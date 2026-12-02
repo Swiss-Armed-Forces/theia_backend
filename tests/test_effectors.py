@@ -187,6 +187,12 @@ class IndirectEffectorTest(unittest.TestCase):
         defaults.update(overrides)
         return IndirectFireEffector(**defaults)
 
+    def test_projectile_navigation_gain_defaults_to_4(self):
+        # Existing scenarios do not set the field and must stay valid.
+        effector = self._make_effector()
+
+        self.assertEqual(effector.projectile_navigation_gain, 4.0)
+
     def test_too_far_away(self):
         effector = self._make_effector(combat_range=10_000)
         target = Target(

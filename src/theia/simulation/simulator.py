@@ -709,6 +709,7 @@ class Simulator(Trigger, AbstractEventListener):
                     info=effector.projectile_info,
                     speed=effector.projectile_speed,
                     max_dist=effector.projectile_max_dist,
+                    navigation_gain=effector.projectile_navigation_gain,
                     point=effector.point,
                     rcs=effector.projectile_rcs,
                     effector=projectile,

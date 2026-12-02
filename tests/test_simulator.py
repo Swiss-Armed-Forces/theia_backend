@@ -329,6 +329,8 @@ class SimulatorIndirectFireTest(unittest.TestCase):
             # 0.5 => must wait 2s between shots (cadence lives on the
             # effector, not the controller - see tests/test_effectors.py).
             cadence=0.5,
+            # Non-default, so the test can check it is passed on.
+            projectile_navigation_gain=3.0,
         )
         launcher = StaticGbadController(
             target_id=4,
@@ -385,6 +387,7 @@ class SimulatorIndirectFireTest(unittest.TestCase):
         # Must be the assigned track ID ("6"), not the ground-truth target ID
         # (1) the shot happened to resolve against.
         self.assertEqual(living.child.assigned_track_id, "6")
+        self.assertEqual(living.child.navigation_gain, 3.0)
 
         # Tick 2:
         # cadence (2s cooldown) suppresses an immediate second launch.
