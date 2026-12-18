@@ -7,6 +7,7 @@ import pydantic
 
 from theia.coordinates import CoordinateTransformations
 from theia.effectors import DirectFireEffector, IndirectFireEffector
+from theia.guidance_law import AbstractGuidanceLaw, ProportionalNavigation
 from theia.simulation.controllers.homing_effector import HomingSystem
 from theia.terrain import DummyTerrain
 from theia.types import (
@@ -103,6 +104,20 @@ def _norm(a):
 def _point_xyz(point):
     """Position as (x, y, z); valid with the identity coordinate patch."""
     return (point.lat, point.lon, point.alt)
+
+
+class ConstantTurnRate(AbstractGuidanceLaw):
+    """
+    Test double: turns left (about +z) at a constant rate [rad/s],
+    a = rate * (z x v) = rate * (-v_y, v_x, 0), i. e. an exact circle of
+    radius |v| / rate.
+    """
+
+    rate: float
+
+    def acceleration(self, state):
+        vx, vy, _ = state.velocity
+        return (-self.rate * vy, self.rate * vx, 0.0)
 
 
 class IdentityCoordinatesMixin:
@@ -683,7 +698,7 @@ class TestProportionalNavigationFlight(IdentityCoordinatesMixin, HomingSystemTes
         params = dict(
             speed=300.0,
             max_dist=100_000.0,
-            navigation_gain=4.0,
+            guidance=ProportionalNavigation(gain=4.0),
             # Explicit, so changing the default does not change these flights.
             guidance_period=0.05,
             velocity=Velocity(
@@ -746,7 +761,7 @@ class TestProportionalNavigationFlight(IdentityCoordinatesMixin, HomingSystemTes
         track = make_linear_track((1000.0, -1000.0, 0.0), (0.0, 100.0, 0.0))
         system = self.make_system(
             speed=100.0,
-            navigation_gain=4.0,
+            guidance=ProportionalNavigation(gain=4.0),
             velocity=Velocity(vx=100.0, vy=0.0, vz=0.0),
             point=Point(lat=0.0, lon=0.0, alt=0.0),
         )
@@ -951,7 +966,7 @@ class TestProportionalNavigationFlight(IdentityCoordinatesMixin, HomingSystemTes
         system = self.make_system(
             speed=300.0,
             max_dist=100_000.0,
-            navigation_gain=4.0,
+            guidance=ProportionalNavigation(gain=4.0),
             point=Point(lat=0.0, lon=0.0, alt=0.0),
         )
         theta = 100.0 * 1.0 / 2000.0
@@ -969,13 +984,34 @@ class TestProportionalNavigationFlight(IdentityCoordinatesMixin, HomingSystemTes
 
     def test_zero_gain_flies_straight(self):
         system, track = self.make_crossing_flight(
-            navigation_gain=0.0, velocity=Velocity(vx=300.0, vy=0.0, vz=0.0)
+            guidance=ProportionalNavigation(gain=0.0),
+            velocity=Velocity(vx=300.0, vy=0.0, vz=0.0),
         )
 
         records = self.fly(system, track, t_max=5.0)
 
         self.assertVectorAlmostEqual(records[-1]["velocity"], (300.0, 0.0, 0.0))
         self.assertVectorAlmostEqual(records[-1]["position"], (1500.0, 0.0, 0.0))
+
+    def test_flies_the_injected_guidance_law(self):
+        # Constant turn rate Omega = pi / 2 at V = 100 m/s: after 1 s a
+        # quarter circle of radius V / Omega = 200 / pi,
+        #     p = (200 / pi, 200 / pi, 0), v = (0, 100, 0).
+        # The target is far away and stationary (no snap, no pass).
+        track = make_linear_track((1e6, 1e6, 0.0), (0.0, 0.0, 0.0))
+        system = self.make_system(
+            speed=100.0,
+            guidance=ConstantTurnRate(rate=math.pi / 2),
+            velocity=Velocity(vx=100.0, vy=0.0, vz=0.0),
+            point=Point(lat=0.0, lon=0.0, alt=0.0),
+        )
+
+        records = self.fly(system, track, t_max=1.0)
+
+        self.assertVectorAlmostEqual(
+            records[0]["position"], (200 / math.pi, 200 / math.pi, 0.0)
+        )
+        self.assertVectorAlmostEqual(records[0]["velocity"], (0.0, 100.0, 0.0))
 
     def position_after_10_s(self, guidance_period):
         """Position [m] on the crossing flight after 10 s (before any hit)."""
@@ -1127,7 +1163,7 @@ class TestProportionalNavigationFlight(IdentityCoordinatesMixin, HomingSystemTes
         system = self.make_system(
             speed=300.0,
             max_dist=100_000.0,
-            navigation_gain=4.0,
+            guidance=ProportionalNavigation(gain=4.0),
             guidance_period=0.05,
             velocity=Velocity(vx=300.0, vy=0.0, vz=0.0),
             point=Point(lat=0.0, lon=0.0, alt=0.0),
@@ -1221,7 +1257,7 @@ class TestProportionalNavigationFlight(IdentityCoordinatesMixin, HomingSystemTes
         system = self.make_system(
             speed=300.0,
             max_dist=100_000.0,
-            navigation_gain=0.0,
+            guidance=ProportionalNavigation(gain=0.0),
             guidance_period=0.05,
             velocity=Velocity(vx=300.0, vy=0.0, vz=0.0),
             point=Point(lat=0.0, lon=0.0, alt=0.0),
@@ -1265,7 +1301,7 @@ class TestProportionalNavigationFlight(IdentityCoordinatesMixin, HomingSystemTes
         system = self.make_system(
             speed=300.0,
             max_dist=100_000.0,
-            navigation_gain=4.0,
+            guidance=ProportionalNavigation(gain=4.0),
             guidance_period=0.05,
             velocity=Velocity(vx=300.0, vy=0.0, vz=0.0),
             point=Point(lat=0.0, lon=0.0, alt=0.0),
@@ -1328,18 +1364,43 @@ class TestHomingSystemValidation(unittest.TestCase):
     def test_defaults(self):
         system = HomingSystem(**self.make_kwargs())
 
-        self.assertEqual(system.navigation_gain, 4.0)
+        self.assertEqual(system.guidance, ProportionalNavigation(gain=4.0))
         self.assertEqual(system.guidance_period, 0.05)
 
-    def test_negative_navigation_gain_is_rejected(self):
+    def test_default_guidance_is_not_shared_between_systems(self):
+        first = HomingSystem(**self.make_kwargs())
+        second = HomingSystem(**self.make_kwargs())
+
+        self.assertIsNot(first.guidance, second.guidance)
+
+    def test_accepts_any_guidance_law(self):
+        law = ConstantTurnRate(rate=0.5)
+
+        system = HomingSystem(**self.make_kwargs(guidance=law))
+
+        self.assertIs(system.guidance, law)
+
+    def test_rejects_a_guidance_that_is_not_a_law(self):
         with self.assertRaises(pydantic.ValidationError):
-            HomingSystem(**self.make_kwargs(navigation_gain=-1.0))
+            HomingSystem(**self.make_kwargs(guidance=4.0))
 
     def test_non_positive_guidance_period_is_rejected(self):
         for guidance_period in (0.0, -0.05):
             with self.subTest(guidance_period=guidance_period):
                 with self.assertRaises(pydantic.ValidationError):
                     HomingSystem(**self.make_kwargs(guidance_period=guidance_period))
+
+    def test_not_a_number_guidance_period_is_rejected(self):
+        # NaN > 0 is false, so the bound check rejects it.
+        with self.assertRaises(pydantic.ValidationError):
+            HomingSystem(**self.make_kwargs(guidance_period=float("nan")))
+
+    def test_infinite_guidance_period_means_one_sub_step_per_step(self):
+        # "Maximum sub-step" has no upper bound: a period longer than the
+        # step gives one sub-step (see test_guided_flight), so inf is valid.
+        system = HomingSystem(**self.make_kwargs(guidance_period=float("inf")))
+
+        self.assertEqual(system.guidance_period, float("inf"))
 
 
 if __name__ == "__main__":

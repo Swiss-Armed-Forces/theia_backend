@@ -25,11 +25,17 @@ truncation error is O(x^4), i.e. below 1e-16 relative.
 """
 
 
-def _dot(a: VectorLike, b: VectorLike) -> float:
+# Vector arithmetic on 3-vectors, shared with ``theia.guidance_law`` and
+# ``theia.guided_flight``.
+
+
+def dot(a: VectorLike, b: VectorLike) -> float:
+    """Dot product a . b."""
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-def _cross(a: VectorLike, b: VectorLike) -> Vector:
+def cross(a: VectorLike, b: VectorLike) -> Vector:
+    """Cross product a x b."""
     return (
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -37,16 +43,24 @@ def _cross(a: VectorLike, b: VectorLike) -> Vector:
     )
 
 
-def _add(a: VectorLike, b: VectorLike) -> Vector:
+def add(a: VectorLike, b: VectorLike) -> Vector:
+    """Sum a + b."""
     return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
 
 
-def _scale(s: float, a: VectorLike) -> Vector:
+def sub(a: VectorLike, b: VectorLike) -> Vector:
+    """Difference a - b."""
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def scale(s: float, a: VectorLike) -> Vector:
+    """Product s * a of the scalar s and the vector a."""
     return (s * a[0], s * a[1], s * a[2])
 
 
-def _norm(a: VectorLike) -> float:
-    return math.sqrt(_dot(a, a))
+def norm(a: VectorLike) -> float:
+    """Euclidean length ``|a|``."""
+    return math.sqrt(dot(a, a))
 
 
 def line_of_sight_rate(r_rel: VectorLike, v_rel: VectorLike) -> Vector:
@@ -55,9 +69,9 @@ def line_of_sight_rate(r_rel: VectorLike, v_rel: VectorLike) -> Vector:
 
     Parameters
     ----------
-    r_rel:
+    r_rel : VectorLike
         Relative position, target minus missile [m]
-    v_rel:
+    v_rel : VectorLike
         Relative velocity, target minus missile [m/s]
 
     Returns
@@ -66,10 +80,10 @@ def line_of_sight_rate(r_rel: VectorLike, v_rel: VectorLike) -> Vector:
         omega = (r_rel x v_rel) / (r_rel . r_rel) [rad/s]; zero if
         ``r_rel`` is zero (missile on the target).
     """
-    r_squared = _dot(r_rel, r_rel)
+    r_squared = dot(r_rel, r_rel)
     if r_squared == 0.0:
         return (0.0, 0.0, 0.0)
-    return _scale(1.0 / r_squared, _cross(r_rel, v_rel))
+    return scale(1.0 / r_squared, cross(r_rel, v_rel))
 
 
 def proportional_navigation(
@@ -82,21 +96,21 @@ def proportional_navigation(
     Lateral acceleration command of pure proportional navigation.
 
     a = gain * (omega x v_missile), with omega the LOS rate. Its direction is
-    the unit lift vector (omega x V_M) / |omega x V_M| and its magnitude
-    gain * |omega x V_M|. It is perpendicular to ``v_missile``, so it only
+    the unit lift vector (omega x V_M) / ``|omega x V_M|`` and its magnitude
+    gain * ``|omega x V_M|``. It is perpendicular to ``v_missile``, so it only
     turns the missile and never changes its speed. No division by
-    |omega x V_M| is needed, so a vanishing command (collision course,
+    ``|omega x V_M|`` is needed, so a vanishing command (collision course,
     omega parallel to the flight direction) is exactly zero.
 
     Parameters
     ----------
-    r_rel:
+    r_rel : VectorLike
         Relative position, target minus missile [m]
-    v_rel:
+    v_rel : VectorLike
         Relative velocity, target minus missile [m/s]
-    v_missile:
+    v_missile : VectorLike
         Missile velocity [m/s]
-    gain:
+    gain : float
         Navigation gain G1 (dimensionless, typically 3 to 5)
 
     Returns
@@ -105,7 +119,7 @@ def proportional_navigation(
         Commanded acceleration [m/s^2]
     """
     omega = line_of_sight_rate(r_rel, v_rel)
-    return _scale(gain, _cross(omega, v_missile))
+    return scale(gain, cross(omega, v_missile))
 
 
 def fly_arc(
@@ -120,7 +134,7 @@ def fly_arc(
     The acceleration is held constant relative to the missile (constant
     magnitude, perpendicular to the current velocity, fixed turn plane), so
     the missile flies an exact circular arc. With e1 = v / V,
-    e2 = a / |a| and turn rate W = |a| / V::
+    e2 = a / ``|a|`` and turn rate W = ``|a|`` / V::
 
         v(h) = V (cos(W h) e1 + sin(W h) e2)
         p(h) = p + V h (sin(W h) / (W h) e1 + (1 - cos(W h)) / (W h) e2)
@@ -130,13 +144,13 @@ def fly_arc(
 
     Parameters
     ----------
-    position:
+    position : VectorLike
         Start position [m]
-    velocity:
+    velocity : VectorLike
         Start velocity [m/s]; its magnitude is the constant speed
-    acceleration:
+    acceleration : VectorLike
         Lateral acceleration [m/s^2]
-    h:
+    h : float
         Duration [s]
 
     Returns
@@ -144,15 +158,15 @@ def fly_arc(
     tuple[Vector, Vector]
         Position [m] and velocity [m/s] after ``h`` seconds
     """
-    speed = _norm(velocity)
+    speed = norm(velocity)
     if speed == 0.0:
         return (tuple(map(float, position)), (0.0, 0.0, 0.0))
-    e1 = _scale(1.0 / speed, velocity)
-    lateral = _add(acceleration, _scale(-_dot(acceleration, e1), e1))
-    lateral_magnitude = _norm(lateral)
+    e1 = scale(1.0 / speed, velocity)
+    lateral = add(acceleration, scale(-dot(acceleration, e1), e1))
+    lateral_magnitude = norm(lateral)
     if lateral_magnitude == 0.0:
-        return (_add(position, _scale(h, velocity)), tuple(map(float, velocity)))
-    e2 = _scale(1.0 / lateral_magnitude, lateral)
+        return (add(position, scale(h, velocity)), tuple(map(float, velocity)))
+    e2 = scale(1.0 / lateral_magnitude, lateral)
     angle = lateral_magnitude / speed * h
 
     if angle < _SMALL_TURN_ANGLE:
@@ -163,15 +177,15 @@ def fly_arc(
         sin_over_angle = math.sin(angle) / angle
         one_minus_cos_over_angle = (1.0 - math.cos(angle)) / angle
 
-    displacement = _add(
-        _scale(speed * h * sin_over_angle, e1),
-        _scale(speed * h * one_minus_cos_over_angle, e2),
+    displacement = add(
+        scale(speed * h * sin_over_angle, e1),
+        scale(speed * h * one_minus_cos_over_angle, e2),
     )
-    new_velocity = _add(
-        _scale(speed * math.cos(angle), e1),
-        _scale(speed * math.sin(angle), e2),
+    new_velocity = add(
+        scale(speed * math.cos(angle), e1),
+        scale(speed * math.sin(angle), e2),
     )
-    return (_add(position, displacement), new_velocity)
+    return (add(position, displacement), new_velocity)
 
 
 def intercept_time(
@@ -184,7 +198,7 @@ def intercept_time(
 
     The target keeps its velocity; the missile flies straight at ``speed``
     from its current position. They meet at the earliest t >= 0 with
-    |r_rel + v_target t| = speed t, i.e. the positive root of
+    ``|r_rel + v_target t| = speed t``, i.e. the positive root of
 
         (v_target . v_target - speed^2) t^2 + 2 (r_rel . v_target) t
             + r_rel . r_rel = 0.
@@ -194,11 +208,11 @@ def intercept_time(
 
     Parameters
     ----------
-    r_rel:
+    r_rel : VectorLike
         Relative position, target minus missile [m]
-    v_target:
+    v_target : VectorLike
         Target velocity [m/s]
-    speed:
+    speed : float
         Missile speed [m/s], > 0
 
     Returns
@@ -208,11 +222,11 @@ def intercept_time(
         intercept exists (target faster than the missile and receding or
         passing too far away, or as fast and not approaching).
     """
-    c = _dot(r_rel, r_rel)
+    c = dot(r_rel, r_rel)
     if c == 0.0:
         return 0.0
-    a = _dot(v_target, v_target) - speed * speed
-    b = 2.0 * _dot(r_rel, v_target)
+    a = dot(v_target, v_target) - speed * speed
+    b = 2.0 * dot(r_rel, v_target)
 
     if abs(a) <= 1e-12 * speed * speed:
         # Target as fast as the missile: linear equation b t + c = 0.
@@ -251,17 +265,17 @@ def closest_approach(
     offset from the target changes linearly,
     offset(t) = missile_offset + relative_velocity * t, and the distance is
     smallest at t = -missile_offset . relative_velocity
-    / |relative_velocity|^2, clamped to [0, duration].
+    / ``|relative_velocity|^2``, clamped to [0, duration].
 
     Parameters
     ----------
-    missile_offset:
+    missile_offset : VectorLike
         Position of the missile relative to the target at the start of the
         interval, missile minus target [m]. Note the sign: the opposite of
         ``r_rel`` in the other functions.
-    relative_velocity:
+    relative_velocity : VectorLike
         Missile minus target velocity [m/s]
-    duration:
+    duration : float
         Length of the interval [s], >= 0
 
     Returns
@@ -271,10 +285,10 @@ def closest_approach(
         [0, ``duration``] [s], and ``miss_vector``, offset(t_closest) [m],
         whose length is the miss distance.
     """
-    speed_squared = _dot(relative_velocity, relative_velocity)
+    speed_squared = dot(relative_velocity, relative_velocity)
     if speed_squared == 0.0:
         t_closest = 0.0
     else:
-        t_closest = -_dot(missile_offset, relative_velocity) / speed_squared
+        t_closest = -dot(missile_offset, relative_velocity) / speed_squared
         t_closest = min(max(t_closest, 0.0), duration)
-    return (t_closest, _add(missile_offset, _scale(t_closest, relative_velocity)))
+    return (t_closest, add(missile_offset, scale(t_closest, relative_velocity)))

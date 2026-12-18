@@ -26,4 +26,5 @@ visualisation frontend, see their respective repositories.
    concepts/physics_model
    concepts/architecture
    concepts/cruise_missile
+   concepts/homing_system
    api

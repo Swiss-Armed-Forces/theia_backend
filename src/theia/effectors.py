@@ -1,11 +1,12 @@
 import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import pydantic
 
 from theia.config import UNKNOWN_ID, UNKNOWN_TIME
 from theia.distance import line_of_sight_distance
+from theia.guidance_law import AbstractGuidanceLaw, ProportionalNavigation
 from theia.terrain import AbstractTerrainModel
 from theia.types import (
     AbstractEffector,
@@ -133,10 +134,12 @@ class IndirectFireEffector(AbstractEffector):
     projectile_info: TargetInfo
     projectile_rcs: ConcreteRcsModel
     projectile_name: str = ""
-    projectile_navigation_gain: float = 4.0
+    projectile_guidance: AbstractGuidanceLaw = field(
+        default_factory=ProportionalNavigation
+    )
     """
-    Navigation gain of the launched projectile's proportional navigation
-    (dimensionless, >= 0, typically 3 to 5). See ``HomingSystem``.
+    Guidance law of the launched projectile, proportional navigation with gain
+    4 by default. A template: each launch gets its own deep copy.
     """
     assigned_track_id: Optional[str] = None
     """

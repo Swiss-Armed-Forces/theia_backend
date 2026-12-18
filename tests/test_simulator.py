@@ -13,6 +13,7 @@ from theia.data_loading_testing import load_pcl_reference_data
 from theia.detection.pcl import PclDetector
 from theia.detection.pet import PetDetector
 from theia.effectors import DirectFireEffector, IndirectFireEffector
+from theia.guidance_law import ProportionalNavigation
 from theia.simulation.actions import ActionExecutedEvent, ToggleMonostaticRadarAction
 from theia.simulation.controllers.controller_group import ControllerGroup
 from theia.simulation.controllers.homing_effector import HomingSystem
@@ -330,7 +331,7 @@ class SimulatorIndirectFireTest(unittest.TestCase):
             # effector, not the controller - see tests/test_effectors.py).
             cadence=0.5,
             # Non-default, so the test can check it is passed on.
-            projectile_navigation_gain=3.0,
+            projectile_guidance=ProportionalNavigation(gain=3.0),
         )
         launcher = StaticGbadController(
             target_id=4,
@@ -387,7 +388,10 @@ class SimulatorIndirectFireTest(unittest.TestCase):
         # Must be the assigned track ID ("6"), not the ground-truth target ID
         # (1) the shot happened to resolve against.
         self.assertEqual(living.child.assigned_track_id, "6")
-        self.assertEqual(living.child.navigation_gain, 3.0)
+        self.assertEqual(living.child.guidance, ProportionalNavigation(gain=3.0))
+        # Each missile gets its own copy of the launcher's template: a guidance
+        # law may keep state.
+        self.assertIsNot(living.child.guidance, effector.projectile_guidance)
 
         # Tick 2:
         # cadence (2s cooldown) suppresses an immediate second launch.

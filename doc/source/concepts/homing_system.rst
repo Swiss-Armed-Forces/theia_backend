@@ -3,16 +3,11 @@
 Homing system (proportional navigation)
 =======================================
 
-.. note::
-
-   Design document, status: **draft for review** (2026-11-30). Once the
-   implementation is done, the "Design decisions" and "Out of scope" sections
-   are kept as rationale; the rest is the user documentation.
-
 A homing system (``HomingSystem``, ``theia.simulation.controllers.homing_effector``)
 is a projectile launched by an ``IndirectFireEffector`` at an assigned track,
 for example a PAC-2/3 interceptor or an interceptor drone. It flies at constant
-speed and steers with *pure proportional navigation* (PN): it turns
+speed and is steered by a pluggable *guidance law* (see `Guidance interface`_).
+The default is *pure proportional navigation* (PN): the missile turns
 proportionally to how fast the line of sight to the target rotates. If the line
 of sight does not rotate, the missile is on a collision course and flies
 straight.
@@ -23,7 +18,7 @@ Guidance law
 All vectors are ECEF (WGS84) Cartesian vectors in metres and metres per second.
 :math:`R_T, V_T` are the target's position and velocity as extrapolated from the
 assigned track, :math:`R_M, V_M` those of the missile. Following
-:cite:`Siouris2004`, the relative position and velocity are
+:footcite:t:`Siouris2004`, the relative position and velocity are
 
 .. math::
 
@@ -47,8 +42,8 @@ and the commanded lateral acceleration has magnitude
 
     a_{L} = G_1 \, \lVert \omega \times V_M \rVert \quad [\mathrm{m/s^2}],
 
-where :math:`G_1` is the dimensionless navigation gain
-(``navigation_gain``). The commanded acceleration vector is
+where :math:`G_1` is the dimensionless navigation gain (``gain`` of
+``ProportionalNavigation``). The commanded acceleration vector is
 :math:`a = a_L \mathbf{1}_L = G_1 \, (\omega \times V_M)`.
 
 Properties used throughout the implementation and the tests:
@@ -68,6 +63,71 @@ Degenerate cases (no division by zero, no NaN):
 - :math:`R_r = 0` (missile on the target): :math:`\omega := 0`.
 - :math:`\omega \times V_M = 0` (no LOS rotation, or rotation axis parallel to
   the flight direction): :math:`a := 0`, the missile keeps its heading.
+
+Guidance interface
+------------------
+
+Guidance is separated from the flight of the missile, so that other guidance
+laws can be plugged into a ``HomingSystem`` and reused by other systems that fly
+to a target. There are two parts.
+
+- **The guidance law** (``theia.guidance_law``) maps the kinematic state to a
+  commanded acceleration. ``AbstractGuidanceLaw`` has one abstract method,
+  ``acceleration(state: GuidanceInput) -> Vector``. ``GuidanceInput`` holds
+  the ECEF position and velocity of the vehicle and of the target at one
+  instant. A law knows nothing about integration, launch or termination.
+  ``ProportionalNavigation`` is the law of the section above. Laws are pydantic
+  models and can keep internal state: there is one instance per vehicle (each
+  launch deep-copies the template of the effector).
+- **The flight helpers** (``theia.guided_flight``) fly a vehicle under any law:
+  ``launch_velocity`` (the launch heading) and ``fly_guided`` (sub-stepping,
+  exact arcs, terminal snap, swept closest-approach check, i. e. steps 3 to 6 of
+  the `Simulation step`_). They are pure functions on ECEF vectors.
+
+The flight model has constant speed: of the command of the law, only the
+component perpendicular to the velocity is realised, which turns the vehicle.
+The component along the velocity would change the speed and is discarded (see
+:ref:`homing_system_motion_model`). A law returns the whole acceleration it
+commands; the flight model applies the part it can realise. Proportional
+navigation commands a purely lateral acceleration, so nothing is discarded for
+it. A flight model with variable speed would be a separate flight helper; the
+laws would not change (see `Out of scope`_).
+
+Selecting a law in a scenario
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The law of the launched projectile is set in the ``projectile_guidance`` field
+of an indirect-fire effector (``"type": "indirect"``), and selected by its
+``type`` tag. If the field is missing, the projectile uses proportional
+navigation with the default gain 4, so scenarios written before the guidance
+interface existed still load unchanged. To change a parameter, give the law
+explicitly. This example sets the gain to 3 instead of the default 4 (the other
+fields of the effector are omitted):
+
+.. code-block:: json
+
+    {
+      "type": "indirect",
+      "projectile_guidance": {"type": "proportional_navigation", "gain": 3.0}
+    }
+
+Adding a law
+~~~~~~~~~~~~
+
+1. Subclass ``AbstractGuidanceLaw`` in ``theia.guidance_law``, with a
+   ``type: Literal["..."]`` tag and its parameters as validated fields, and
+   implement ``acceleration``.
+2. ``ConcreteGuidanceLaw`` is a single-member alias of
+   ``ProportionalNavigation`` for now, because pydantic does not accept a
+   discriminator for a union with one member. With the second law, turn it
+   into ``Annotated[ProportionalNavigation | NewLaw,
+   pydantic.Field(discriminator="type")]``. Scenarios then select the law by
+   its tag.
+3. Test the law's command with hand-derived values (see
+   ``tests/test_guidance_law.py``). The flight under a law is tested with test
+   doubles in ``tests/test_guided_flight.py``; a new law needs no flight tests.
+
+.. _homing_system_motion_model:
 
 Motion model
 ------------
@@ -103,8 +163,8 @@ One ``update(situational_picture, dt)`` at time :math:`t` does:
    Otherwise the track is evaluated once at :math:`t`, giving
    :math:`R_T, V_T`. Within the step the target is extrapolated linearly,
    :math:`R_T(\tau) = R_T + V_T \tau`.
-3. **Launch heading.** On the first update the missile has no velocity yet
-   (PN needs one: with :math:`V_M = 0` it commands nothing). The missile is
+3. **Launch heading** (``launch_velocity``). On the first update the missile has
+   no velocity yet (PN needs one: with :math:`V_M = 0` it commands nothing). The missile is
    launched at speed :math:`V` towards the *predicted intercept point*
    :math:`R_T + V_T t_I`, where :math:`t_I` is the earliest
    :math:`t \ge 0` with
@@ -119,7 +179,7 @@ One ``update(situational_picture, dt)`` at time :math:`t` does:
    its velocity (collision course). If no such :math:`t` exists (a target
    faster than the missile, receding or passing too far away), the missile
    is launched along the line of sight :math:`R_r` instead.
-4. **Terminal snap.** If the target's predicted position :math:`R_T(dt)` lies
+4. **Terminal snap** (``fly_guided``). If the target's predicted position :math:`R_T(dt)` lies
    within reach, :math:`\lVert R_T(dt) - R_M \rVert \le V \cdot dt`, the
    missile flies straight onto :math:`R_T(dt)` and the step ends there. Its
    velocity then points along that last leg, with magnitude :math:`V`. The
@@ -129,7 +189,7 @@ One ``update(situational_picture, dt)`` at time :math:`t` does:
 5. **Guidance sub-steps.** Otherwise, the step is divided into
    :math:`n = \lceil dt / h_{\max} \rceil` sub-steps of length :math:`h = dt / n`
    (``guidance_period`` :math:`= h_{\max}`). Each sub-step evaluates the
-   guidance law and flies the arc above.
+   guidance law (``guidance.acceleration``) and flies the arc above.
 6. **Swept closest-approach check.** In each sub-step the missile's offset
    from the (linearly extrapolated) target, :math:`d(s) = R_M(s) - R_T(s)`,
    is treated as linear in :math:`s \in [0, h]`, with the missile moving along
@@ -196,24 +256,28 @@ Parameters
      - m
      - (required)
      - Distance the missile can fly before it self-destructs.
-   * - ``navigation_gain``
+   * - ``guidance``
      - –
-     - 4
-     - :math:`G_1`, ≥ 0.
+     - ``ProportionalNavigation(gain=4)``
+     - Guidance law (``AbstractGuidanceLaw``), one instance per missile. For
+       proportional navigation the gain :math:`G_1` is finite and ≥ 0.
    * - ``guidance_period``
      - s
      - 0.05
      - Maximum guidance sub-step :math:`h_{\max}`, > 0.
 
-On ``IndirectFireEffector`` the gain is ``projectile_navigation_gain`` (default
-4) and is passed to each launched ``HomingSystem``, like ``projectile_speed``
-and ``projectile_max_dist``. Existing scenarios stay valid.
+On ``IndirectFireEffector`` the law is ``projectile_guidance`` (default
+proportional navigation with gain 4). It is a template: each launched
+``HomingSystem`` gets a deep copy, so laws with internal state are not shared.
+``IndirectFireEffectorFactory`` reads it from the scenario (see
+`Selecting a law in a scenario`_). Existing scenarios stay valid.
 
 Code structure
 --------------
 
-- ``theia.guidance`` (new): pure functions without side effects or coordinate
-  conversions, operating on 3-vectors.
+- ``theia.guidance``: pure functions without side effects or coordinate
+  conversions, operating on 3-vectors. It also has the vector arithmetic
+  (``add``, ``sub``, ``scale``, ``norm``, ``dot``, ``cross``).
 
   - ``line_of_sight_rate(r_rel, v_rel) -> vector`` — :math:`\omega`.
   - ``proportional_navigation(r_rel, v_rel, v_missile, gain) -> vector`` —
@@ -228,16 +292,30 @@ Code structure
     (:math:`d_0`), ``relative_velocity`` missile minus target velocity
     (:math:`\dot d`), ``duration`` the sub-step length :math:`h`.
 
+- ``theia.guidance_law``: the guidance interface (``AbstractGuidanceLaw``,
+  ``GuidanceInput``) and ``ProportionalNavigation``.
+- ``theia.guided_flight``: ``launch_velocity`` and ``fly_guided``, the flight
+  under any guidance law. Pure functions on ECEF vectors.
 - ``HomingSystem`` keeps its public interface (``update``, ``on_event``,
-  targets, firing effectors, suicide rules).
+  targets, firing effectors, suicide rules). It owns the fuel check, the track
+  lookup, the conversion between geodetic and ECEF coordinates and the
+  bookkeeping; the flight is done by ``theia.guided_flight`` under its
+  ``guidance`` law.
 
 Design decisions
 ----------------
 
+- **A guidance law is a command law, not a flight controller.** It maps state
+  to acceleration; launch heading, integration, sub-stepping, terminal snap and
+  swept check are shared, because they depend on the step size of the
+  simulation and not on the law. This is also what other users of guidance
+  (e. g. interceptors on tracks, later possibly path following) have in common.
+  Alternatives not chosen: a law that flies the whole step itself would
+  duplicate the snap and the swept check in every law and could get them wrong.
 - **Pure PN, not true PN.** True PN commands acceleration perpendicular to the
   LOS with magnitude :math:`N' V_c \dot\lambda`; it changes the speed. Pure PN
   (perpendicular to :math:`V_M`) matches the constant-speed assumption and the
-  formulation in :cite:`Siouris2004`.
+  formulation in :footcite:p:`Siouris2004`.
 - **ECEF, free flight.** Guidance works in ECEF like the rest of Theia. The
   missile is a point mass in three-dimensional free flight: without a command
   it moves in a straight line in ECEF, and it is not bound to the Earth's
@@ -309,7 +387,12 @@ Out of scope
 - Seeker model (noise, field of view, lock-on); the missile uses the
   assigned track as is.
 - Terrain collision during flight.
-- Exposing ``navigation_gain``/``guidance_period`` in the scenario editor.
+- Exposing ``projectile_guidance``/``guidance_period`` in the scenario editor.
+- A flight model with variable speed (laws that command speed changes, e. g.
+  throttle or boost-and-glide). It would need decisions on the terminal snap
+  (its reach is ``speed * dt``), on the fuel accounting (``speed`` would only be
+  the launch speed) and on limits for speed and acceleration.
+- A second guidance law. The interface is there, tested with test doubles.
 
 Known limitations
 -----------------
@@ -355,3 +438,5 @@ Known limitations
   Analysts reading kill positions of fast targets should take this spatial
   uncertainty of speed × ``dt`` into account. It shrinks with the simulation
   step.
+
+.. footbibliography::

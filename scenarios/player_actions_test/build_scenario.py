@@ -94,6 +94,8 @@ MEDIUM_RANGE_RADAR_CONFIG = CONFIG_DIR / "medium_range_radar.json"
 SCENARIO_NAME = "Player actions test"
 SEED = 42
 
+# TODO: Check constants.
+
 # Height of effectors above ground [m]
 EFFECTOR_ALTITUDE_OFFSET = 5.0
 # Offset between the camp sites of one launch location [deg latitude]

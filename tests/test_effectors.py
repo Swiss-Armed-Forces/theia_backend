@@ -12,6 +12,7 @@ from theia.effectors import (
     OutOfRangeException,
     TooManyInFlightException,
 )
+from theia.guidance_law import ProportionalNavigation
 from theia.terrain import SrtmTerrainModel
 from theia.types import (
     ConstantRcsModel,
@@ -187,11 +188,17 @@ class IndirectEffectorTest(unittest.TestCase):
         defaults.update(overrides)
         return IndirectFireEffector(**defaults)
 
-    def test_projectile_navigation_gain_defaults_to_4(self):
+    def test_projectile_guidance_defaults_to_proportional_navigation_gain_4(self):
         # Existing scenarios do not set the field and must stay valid.
         effector = self._make_effector()
 
-        self.assertEqual(effector.projectile_navigation_gain, 4.0)
+        self.assertEqual(effector.projectile_guidance, ProportionalNavigation(gain=4.0))
+
+    def test_default_projectile_guidance_is_not_shared_between_effectors(self):
+        first = self._make_effector()
+        second = self._make_effector()
+
+        self.assertIsNot(first.projectile_guidance, second.projectile_guidance)
 
     def test_too_far_away(self):
         effector = self._make_effector(combat_range=10_000)

@@ -7,14 +7,9 @@ from theia.config import UNKNOWN_ID
 from theia.coordinates import CoordinateTransformations
 from theia.distance import line_of_sight_distance
 from theia.effectors import DirectFireEffector, IndirectFireEffector
-from theia.guidance import (
-    Vector,
-    VectorLike,
-    closest_approach,
-    fly_arc,
-    intercept_time,
-    proportional_navigation,
-)
+from theia.guidance import Vector, norm, scale
+from theia.guidance_law import AbstractGuidanceLaw, ProportionalNavigation
+from theia.guided_flight import fly_guided, launch_velocity
 from theia.terrain import AbstractTerrainModel
 from theia.types import (
     AbstractEffector,
@@ -42,31 +37,15 @@ one step early. The tolerance (~1e-9 relative, i. e. 0.3 micrometres per
 """
 
 
-def _add(a: VectorLike, b: VectorLike) -> Vector:
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
-
-
-def _sub(a: VectorLike, b: VectorLike) -> Vector:
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _scale(s: float, a: VectorLike) -> Vector:
-    return (s * a[0], s * a[1], s * a[2])
-
-
-def _norm(a: VectorLike) -> float:
-    return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
-
-
 class HomingSystem(Controller):
     """
-    A target-seeking effector that steers with proportional navigation.
+    A target-seeking effector that steers with a pluggable guidance law.
 
-    The system flies at constant speed towards an assigned track. It steers
-    with *pure proportional navigation* (PN): it turns proportionally to how
-    fast the line of sight to the target rotates, and flies straight on a
-    collision course. It tries to get as close as possible to its target until
-    it runs out of fuel.
+    The system flies at constant speed towards an assigned track. The
+    ``guidance`` law (by default *pure proportional navigation*, PN: it turns
+    proportionally to how fast the line of sight to the target rotates, and
+    flies straight on a collision course) commands the turns. It tries to get
+    as close as possible to its target until it runs out of fuel.
     The system commits suicide if it runs out of fuel or the assigned track disappears.
 
     See :ref:`homing_system` for the guidance law, the simulation step
@@ -80,6 +59,7 @@ class HomingSystem(Controller):
     Sting.
 
     Assumptions:
+
     - Constant speed; the same in all directions,
       i. e. climbing / descending is the same as turning left / right. There
       is no turn (acceleration) limit.
@@ -113,10 +93,12 @@ class HomingSystem(Controller):
     ``n_in_flight`` counter is decremented once this projectile is
     destroyed.
     """
-    navigation_gain: float = pydantic.Field(default=4.0, ge=0.0)
+    guidance: AbstractGuidanceLaw = pydantic.Field(
+        default_factory=ProportionalNavigation
+    )
     """
-    Navigation gain :math:`G_1` of the proportional navigation (dimensionless,
-    typically 3 to 5). Zero means straight flight.
+    Guidance law that steers the system.
+    One instance per system: a law may keep internal state.
     """
     guidance_period: float = pydantic.Field(default=0.05, gt=0.0)
     """
@@ -235,8 +217,16 @@ class HomingSystem(Controller):
             self._next_velocity = velocity
             return self.point
 
-        end_position, end_velocity = self._fly_step(
-            position, velocity, target_position, target_velocity, dt_seconds
+        end_position, end_velocity = fly_guided(
+            position,
+            velocity,
+            target_position,
+            target_velocity,
+            dt_seconds,
+            law=self.guidance,
+            speed=self.speed,
+            guidance_period=self.guidance_period,
+            kill_radius=self.effector.combat_range,
         )
 
         self._next_velocity = end_velocity
@@ -252,89 +242,13 @@ class HomingSystem(Controller):
         """
         Velocity at the start of the step, of magnitude ``speed``.
 
-        Before the first step there is none: the system is launched towards
-        the predicted intercept point (collision course for a target that
-        keeps its velocity), or along the line of sight if there is none.
+        Before the first step there is none: the system is launched, see
+        ``launch_velocity``.
         """
-        speed = _norm(self.velocity.as_tuple())
+        speed = norm(self.velocity.as_tuple())
         if speed > 0.0:
-            return _scale(self.speed / speed, self.velocity.as_tuple())
-
-        r_rel = _sub(target_position, position)
-        t_intercept = intercept_time(r_rel, target_velocity, self.speed)
-        aim = (
-            r_rel
-            if t_intercept is None
-            else _add(r_rel, _scale(t_intercept, target_velocity))
-        )
-        length = _norm(aim)
-        if length == 0.0:
-            # On the target: there is no direction to fly in.
-            return (0.0, 0.0, 0.0)
-        return _scale(self.speed / length, aim)
-
-    def _fly_step(
-        self,
-        position: Vector,
-        velocity: Vector,
-        target_position: Vector,
-        target_velocity: Vector,
-        dt_seconds: float,
-    ) -> tuple[Vector, Vector]:
-        """
-        Position and velocity after ``dt_seconds``, in ECEF.
-
-        1. Terminal snap: if the target's position at the end of the step is
-           within reach, fly straight onto it.
-        2. Otherwise fly guidance sub-steps. In each, check in closed form
-           whether the missile passes the target within the kill radius; if
-           so the outcome is decided and the step ends with the missile riding
-           along with the target at the miss vector.
-        """
-        reach = self.speed * dt_seconds
-        target_at_end = _add(target_position, _scale(dt_seconds, target_velocity))
-
-        leg = _sub(target_at_end, position)
-        leg_length = _norm(leg)
-        if leg_length <= reach:
-            # Velocity along the last leg at full speed; unchanged if the leg
-            # has no length.
-            if leg_length > 0.0:
-                velocity = _scale(self.speed / leg_length, leg)
-            return target_at_end, velocity
-
-        kill_radius = self.effector.combat_range
-        # The tolerance guards against a sub-step count one too large from
-        # floating-point noise in the quotient (e.g. 1 / 0.025).
-        n_sub_steps = max(1, math.ceil(dt_seconds / self.guidance_period - 1e-9))
-        h = dt_seconds / n_sub_steps
-
-        for k in range(n_sub_steps):
-            target_now = _add(target_position, _scale(k * h, target_velocity))
-            acceleration = proportional_navigation(
-                _sub(target_now, position),
-                _sub(target_velocity, velocity),
-                velocity,
-                self.navigation_gain,
-            )
-            next_position, next_velocity = fly_arc(position, velocity, acceleration, h)
-
-            # Closest approach within the sub-step, both moving linearly
-            # (the missile along the chord of its arc).
-            t_closest, miss = closest_approach(
-                _sub(position, target_now),
-                _sub(_scale(1.0 / h, _sub(next_position, position)), target_velocity),
-                h,
-            )
-            if _norm(miss) <= kill_radius:
-                _, velocity_at_closest = fly_arc(
-                    position, velocity, acceleration, t_closest
-                )
-                return _add(target_at_end, miss), velocity_at_closest
-
-            position, velocity = next_position, next_velocity
-
-        return position, velocity
+            return scale(self.speed / speed, self.velocity.as_tuple())
+        return launch_velocity(position, target_position, target_velocity, self.speed)
 
     def _get_targets(self) -> list[Target]:
         return [

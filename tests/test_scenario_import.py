@@ -12,6 +12,7 @@ import shapely
 
 from theia.distance import line_of_sight_distance
 from theia.effectors import DirectFireEffector, IndirectFireEffector
+from theia.guidance_law import ProportionalNavigation
 from theia.simulation.controllers.critical_infrastructure_controller import (
     CriticalInfrastructureController,
 )
@@ -202,6 +203,74 @@ class IndirectFireEffectorFactoryTest(unittest.TestCase):
             effector.projectile_info,
             TargetInfos.INTERCEPTOR.with_party(Party.BLUE),
         )
+
+    def test_guidance_defaults_to_proportional_navigation_gain_4(self):
+        effector = get_indirect_factory().to_effector(srtm, is_blue=True)
+
+        self.assertEqual(effector.projectile_guidance, ProportionalNavigation(gain=4.0))
+
+    def test_guidance_reaches_the_effector(self):
+        factory = get_indirect_factory()
+        factory.projectile_guidance = ProportionalNavigation(gain=2.5)
+
+        effector = factory.to_effector(srtm, is_blue=True)
+
+        self.assertEqual(effector.projectile_guidance, ProportionalNavigation(gain=2.5))
+
+    def test_guidance_survives_a_json_round_trip(self):
+        factory = get_indirect_factory()
+        factory.projectile_guidance = ProportionalNavigation(gain=2.5)
+
+        restored = IndirectFireEffectorFactory.model_validate_json(
+            factory.model_dump_json()
+        )
+
+        self.assertEqual(restored.projectile_guidance, ProportionalNavigation(gain=2.5))
+
+    def test_scenario_without_guidance_stays_valid(self):
+        # Scenario files written before the field existed.
+        data = get_indirect_factory().model_dump(mode="json")
+        del data["projectile_guidance"]
+
+        restored = IndirectFireEffectorFactory.model_validate(data)
+
+        self.assertEqual(restored.projectile_guidance, ProportionalNavigation(gain=4.0))
+
+    def test_negative_guidance_gain_is_rejected_at_scenario_load(self):
+        # Rejected when the scenario is read, not mid-simulation at the first
+        # launch (IndirectFireEffector is a plain dataclass and does not
+        # validate).
+        data = get_indirect_factory().model_dump(mode="json")
+        data["projectile_guidance"] = {"type": "proportional_navigation", "gain": -1.0}
+
+        with self.assertRaises(pydantic.ValidationError) as context:
+            IndirectFireEffectorFactory.model_validate(data)
+
+        self.assertEqual(
+            context.exception.errors()[0]["loc"], ("projectile_guidance", "gain")
+        )
+
+    def test_infinite_guidance_gain_is_rejected_at_scenario_load(self):
+        data = get_indirect_factory().model_dump(mode="json")
+        data["projectile_guidance"] = {
+            "type": "proportional_navigation",
+            "gain": float("inf"),
+        }
+
+        with self.assertRaises(pydantic.ValidationError) as context:
+            IndirectFireEffectorFactory.model_validate(data)
+
+        self.assertEqual(
+            context.exception.errors()[0]["loc"], ("projectile_guidance", "gain")
+        )
+
+    def test_guidance_is_selected_by_type_tag_in_json(self):
+        data = get_indirect_factory().model_dump(mode="json")
+        data["projectile_guidance"] = {"type": "proportional_navigation", "gain": 3.0}
+
+        restored = IndirectFireEffectorFactory.model_validate(data)
+
+        self.assertEqual(restored.projectile_guidance, ProportionalNavigation(gain=3.0))
 
     def test_to_effector_red(self):
         effector = get_indirect_factory().to_effector(srtm, is_blue=False)

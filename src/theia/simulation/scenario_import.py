@@ -34,6 +34,7 @@ from theia.detection.pet import PetDetector
 from theia.distance import line_of_sight_distance
 from theia.effectors import DirectFireEffector, IndirectFireEffector
 from theia.grids import LatLonHeightGrid
+from theia.guidance_law import ConcreteGuidanceLaw, ProportionalNavigation
 from theia.simulation.controllers.action_controller import ActionController
 from theia.simulation.controllers.camp_site_controller import CampSiteController
 from theia.simulation.controllers.controller_group import ControllerGroup
@@ -188,6 +189,12 @@ class IndirectFireEffectorFactory(pydantic.BaseModel):
     projectile_max_dist: float
     """Maximum distance the launched projectile can travel [m]"""
     projectile_rcs: ConstantRcsModel
+    projectile_guidance: ConcreteGuidanceLaw = pydantic.Field(
+        default_factory=ProportionalNavigation
+    )
+    """
+    Guidance law of the launched projectile, selected by its ``type`` tag.
+    """
     max_in_flight: int = 1
     """
     Maximum number of this effector's own projectiles allowed to be in
@@ -211,6 +218,7 @@ class IndirectFireEffectorFactory(pydantic.BaseModel):
                 Party.from_is_blue(is_blue)
             ),
             projectile_rcs=self.projectile_rcs,
+            projectile_guidance=self.projectile_guidance,
             max_in_flight=self.max_in_flight,
         )
 
