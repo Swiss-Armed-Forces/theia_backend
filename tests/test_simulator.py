@@ -13,6 +13,8 @@ from theia.data_loading_testing import load_pcl_reference_data
 from theia.detection.pcl import PclDetector
 from theia.detection.pet import PetDetector
 from theia.effectors import DirectFireEffector, IndirectFireEffector
+from theia.guidance_law import ProportionalNavigation
+from theia.simulation.actions import ActionExecutedEvent, ToggleMonostaticRadarAction
 from theia.simulation.controllers.controller_group import ControllerGroup
 from theia.simulation.controllers.homing_effector import HomingSystem
 from theia.simulation.controllers.living_controller import LivingController
@@ -86,11 +88,15 @@ class SimulatorTest(unittest.TestCase):
         simulator = Simulator(
             pcl_detector=PclDetector(),
             pet_detector=PetDetector(terrain_model=terrain),
-            blue_controller=MonostaticRadarController(
-                len(scripted_target_controller._controllers) + 1,
-                radar,
-                True,
-                ConstantRcsModel(rcs=1.0),
+            blue_controller=ControllerGroup(
+                [
+                    MonostaticRadarController(
+                        len(scripted_target_controller._controllers) + 1,
+                        radar,
+                        True,
+                        ConstantRcsModel(rcs=1.0),
+                    )
+                ]
             ),
             red_controller=scripted_target_controller,
             blue_tracker=DummyTracker(),
@@ -141,11 +147,15 @@ class SimulatorTest(unittest.TestCase):
         simulator = Simulator(
             pcl_detector=PclDetector(),
             pet_detector=PetDetector(terrain_model=terrain),
-            blue_controller=MonostaticRadarController(
-                len(scripted_target_controller._controllers) + 1,
-                radar,
-                True,
-                ConstantRcsModel(rcs=1.0),
+            blue_controller=ControllerGroup(
+                [
+                    MonostaticRadarController(
+                        len(scripted_target_controller._controllers) + 1,
+                        radar,
+                        True,
+                        ConstantRcsModel(rcs=1.0),
+                    )
+                ]
             ),
             red_controller=scripted_target_controller,
             blue_tracker=DummyTracker(),
@@ -209,6 +219,8 @@ class SimulatorEffectorsTest(unittest.TestCase, AbstractEventListener):
         # Event with ID 1 is the shot, event with ID 2 the kill event.
         self.assertEqual(event.target_id, 1)
         self.assertEqual(event.id, 2)
+        # The killed target is RED's fixed-wing aircraft.
+        self.assertEqual(event.party, Party.RED)
         self.assertEqual(event.time, datetime.datetime.fromtimestamp(25, datetime.UTC))
 
         # Make sure that the kill event occurs only once.
@@ -285,7 +297,7 @@ class SimulatorIndirectFireTest(unittest.TestCase):
         # correspond to multiple targets, or to clutter).
         track = Track(
             id="6",
-            target_info=TargetInfos.UNKNOWN,
+            target_info=TargetInfos.FIXED_WING.with_party(Party.RED),
             states=[
                 (t0, np.array([x, 0.0, y, 0.0, z, 0.0])),
                 (
@@ -318,6 +330,8 @@ class SimulatorIndirectFireTest(unittest.TestCase):
             # 0.5 => must wait 2s between shots (cadence lives on the
             # effector, not the controller - see tests/test_effectors.py).
             cadence=0.5,
+            # Non-default, so the test can check it is passed on.
+            projectile_guidance=ProportionalNavigation(gain=3.0),
         )
         launcher = StaticGbadController(
             target_id=4,
@@ -333,7 +347,7 @@ class SimulatorIndirectFireTest(unittest.TestCase):
             pcl_detector=PclDetector(),
             pet_detector=PetDetector(terrain_model=terrain),
             blue_controller=blue_group,
-            red_controller=red_stub,
+            red_controller=ControllerGroup([red_stub]),
             blue_tracker=_FixedTrackTracker(track),
             red_tracker=DummyTracker(),
             start_time=t0,
@@ -374,6 +388,10 @@ class SimulatorIndirectFireTest(unittest.TestCase):
         # Must be the assigned track ID ("6"), not the ground-truth target ID
         # (1) the shot happened to resolve against.
         self.assertEqual(living.child.assigned_track_id, "6")
+        self.assertEqual(living.child.guidance, ProportionalNavigation(gain=3.0))
+        # Each missile gets its own copy of the launcher's template: a guidance
+        # law may keep state.
+        self.assertIsNot(living.child.guidance, effector.projectile_guidance)
 
         # Tick 2:
         # cadence (2s cooldown) suppresses an immediate second launch.
@@ -411,7 +429,7 @@ class SimulatorIndirectFireTest(unittest.TestCase):
         )
         track = Track(
             id="6",
-            target_info=TargetInfos.UNKNOWN,
+            target_info=TargetInfos.FIXED_WING.with_party(Party.RED),
             states=[
                 (t0, np.array([x, 0.0, y, 0.0, z, 0.0])),
                 (
@@ -460,7 +478,7 @@ class SimulatorIndirectFireTest(unittest.TestCase):
             pcl_detector=PclDetector(),
             pet_detector=PetDetector(terrain_model=terrain),
             blue_controller=blue_group,
-            red_controller=red_stub,
+            red_controller=ControllerGroup([red_stub]),
             blue_tracker=_FixedTrackTracker(track),
             red_tracker=DummyTracker(),
             start_time=t0,
@@ -534,7 +552,7 @@ class TrackingErrorWastesAmmoTest(unittest.TestCase):
         )
         track = Track(
             id="9",
-            target_info=TargetInfos.UNKNOWN,
+            target_info=TargetInfos.FIXED_WING.with_party(Party.RED),
             states=[
                 (t0, np.array([x, 0.0, y, 0.0, z, 0.0])),
                 (
@@ -553,7 +571,7 @@ class TrackingErrorWastesAmmoTest(unittest.TestCase):
             pcl_detector=PclDetector(),
             pet_detector=PetDetector(terrain_model=terrain),
             blue_controller=blue_controller,
-            red_controller=red_stub,
+            red_controller=ControllerGroup([red_stub]),
             blue_tracker=blue_tracker,
             red_tracker=DummyTracker(),
             start_time=t0,
@@ -734,6 +752,156 @@ class MonostaticRotationTimeTest(unittest.TestCase):
             self._detection_times(4.0, t0, [0, 86_401]),
             [0, 86_401],
         )
+
+
+class PlayerSideTest(unittest.TestCase):
+    """A side commanded by a player inside the simulator."""
+
+    def setUp(self):
+        from tests.test_action_controller import RADAR_SENSOR_ID, build_orbat
+        from theia.simulation.scenario_import import (
+            DirectFireEffectorFactory,
+            OrderOfBattle,
+            StaticGbadFactory,
+        )
+        from theia.types import IdProvider
+
+        self.radar_sensor_id = RADAR_SENSOR_ID
+
+        terrain = DummyTerrain(has_los=True)
+        blue_orbat = build_orbat()
+        red_orbat = OrderOfBattle(
+            monostatic_sensors=[],
+            pcl_sensors=[],
+            gbads=[
+                StaticGbadFactory(
+                    target_id=50,
+                    rcs=1.0,
+                    gbad=DirectFireEffectorFactory(
+                        id=50,
+                        name="gbad",
+                        point=Point(lat=46.95, lon=8.01, alt=1.0),
+                        combat_range=100_000.0,
+                        n_attacks_left=5,
+                        cadence=1.0,
+                    ),
+                )
+            ],
+            simulationResults={
+                "monostaticCoverages": [],
+                "pclMinDetectableRcsGrids": [],
+            },
+            oneway_drones=[],
+            ballistic_missiles=[],
+            unused_id_sensor=100,
+            unused_id_receiver=100,
+            unused_id_transmitter=100,
+            unused_id_effector=100,
+            unused_target_id=100,
+        )
+        id_provider = IdProvider()
+        self.id_provider = id_provider
+        blue_orbat.update_id_provider(id_provider)
+        red_orbat.update_id_provider(id_provider)
+        rng = np.random.Generator(np.random.PCG64(seed=1))
+        t0 = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+        self.simulator = Simulator(
+            pcl_detector=PclDetector(),
+            pet_detector=PetDetector(terrain_model=terrain),
+            blue_controller=blue_orbat.to_controller(terrain, True),
+            red_controller=red_orbat.to_controller(terrain, False),
+            blue_tracker=DummyTracker(),
+            red_tracker=DummyTracker(),
+            start_time=t0,
+            time_step=datetime.timedelta(seconds=1),
+            min_time_per_step=datetime.timedelta(seconds=0),
+            termination_criterion=TimeCriterion(t0 + datetime.timedelta(seconds=1000)),
+            rng=rng,
+            listener=InMemoryLogger(),
+            terrain_model=terrain,
+            damage_model=UniformDamageModel(1.0, rng),
+            simulate_clutter=False,
+            id_provider=id_provider,
+        )
+
+    def test_user_controlled(self):
+        self.assertTrue(self.simulator.is_user_controlled(True))
+        self.assertFalse(self.simulator.is_user_controlled(False))
+
+    def test_assign_action_forwards_to_root(self):
+        from theia.simulation.actions import ToggleMonostaticRadarAction
+
+        action = ToggleMonostaticRadarAction(
+            sensor_id=self.radar_sensor_id, new_is_on=False
+        )
+        self.assertTrue(self.simulator.assign_action(True, action))
+        self.assertFalse(self.simulator.assign_action(False, action))
+
+    def test_launch_uses_the_simulation_id_provider(self):
+        from tests.test_action_controller import DESTINATION, LAUNCH_SITE_ID
+        from theia.simulation.actions import LaunchAction
+        from theia.types import Entity
+
+        next_target_id = self.id_provider._free_ids[Entity.TARGET]
+        self.simulator.assign_action(
+            True, LaunchAction(site_id=LAUNCH_SITE_ID, destination=DESTINATION)
+        )
+        self.simulator.advance()
+        self.simulator.advance()
+        self.assertIn(next_target_id, {t.id for t in self.simulator._blue_targets})
+        self.assertEqual(self.id_provider._free_ids[Entity.TARGET], next_target_id + 1)
+
+    def test_action_is_logged(self):
+        self.simulator.assign_action(
+            True,
+            ToggleMonostaticRadarAction(
+                sensor_id=self.radar_sensor_id, new_is_on=False
+            ),
+        )
+        self.simulator.advance()
+        [action] = [
+            e
+            for e in self.simulator._events
+            if isinstance(e, ToggleMonostaticRadarAction)
+        ]
+        [executed] = [
+            e for e in self.simulator._events if isinstance(e, ActionExecutedEvent)
+        ]
+        self.assertEqual(action.party, Party.BLUE)
+        self.assertEqual(action.time, self.simulator._t - self.simulator._dt)
+        self.assertEqual(executed.action_id, action.id)
+        self.assertNotEqual(action.id, executed.id)
+
+
+class SimulatorRootControllerTest(unittest.TestCase):
+    def test_root_controllers_must_be_groups(self):
+        terrain = DummyTerrain(has_los=True)
+        rng = np.random.Generator(np.random.PCG64(seed=1))
+        t0 = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+        leaf = _StationaryTargetController(
+            target_id=1, point=Point(lat=47.0, lon=8.0, alt=0.0)
+        )
+        for blue, red in (
+            (leaf, ControllerGroup([])),
+            (ControllerGroup([]), leaf),
+        ):
+            with self.assertRaises(TypeError):
+                Simulator(
+                    pcl_detector=PclDetector(),
+                    pet_detector=PetDetector(terrain_model=terrain),
+                    blue_controller=blue,
+                    red_controller=red,
+                    blue_tracker=DummyTracker(),
+                    red_tracker=DummyTracker(),
+                    start_time=t0,
+                    time_step=datetime.timedelta(seconds=1),
+                    min_time_per_step=datetime.timedelta(seconds=0),
+                    termination_criterion=TimeCriterion(t0),
+                    rng=rng,
+                    listener=InMemoryLogger(),
+                    terrain_model=terrain,
+                    damage_model=UniformDamageModel(1.0, rng),
+                )
 
 
 if __name__ == "__main__":

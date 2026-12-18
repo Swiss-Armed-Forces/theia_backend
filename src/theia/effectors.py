@@ -1,11 +1,12 @@
 import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import pydantic
 
 from theia.config import UNKNOWN_ID, UNKNOWN_TIME
 from theia.distance import line_of_sight_distance
+from theia.guidance_law import AbstractGuidanceLaw, ProportionalNavigation
 from theia.terrain import AbstractTerrainModel
 from theia.types import (
     AbstractEffector,
@@ -133,6 +134,13 @@ class IndirectFireEffector(AbstractEffector):
     projectile_info: TargetInfo
     projectile_rcs: ConcreteRcsModel
     projectile_name: str = ""
+    projectile_guidance: AbstractGuidanceLaw = field(
+        default_factory=ProportionalNavigation
+    )
+    """
+    Guidance law of the launched projectile, proportional navigation with gain
+    4 by default. A template: each launch gets its own deep copy.
+    """
     assigned_track_id: Optional[str] = None
     """
     ID of the track this launch is aimed at.
@@ -184,6 +192,22 @@ class IndirectFireEffector(AbstractEffector):
             raise OutOfRangeException(
                 f"Target at {target.point} out of range ({self.combat_range:.1f} m)."
             )
+        # TODO: Also require a kinematically feasible intercept, as real fire
+        # control does (launch only if the predicted intercept point lies in
+        # the engagement envelope). Today only the target's current distance
+        # is checked, so a missile can be launched at a target it can never
+        # reach (receding faster than projectile_speed, or intercept beyond
+        # projectile_max_dist). It then wastes ammunition and, with
+        # max_in_flight = 1, blocks this launcher until its fuel runs out
+        # (up to projectile_max_dist / projectile_speed, e.g. 100 s).
+        # Proposal: with t = theia.guidance.intercept_time(target position -
+        # self.point, target.velocity, self.projectile_speed) in ECEF, raise
+        # OutOfRangeException unless t is not None and
+        # self.projectile_speed * t <= self.projectile_max_dist; the launcher
+        # retries next step. Open: should player-ordered launches bypass the
+        # check? Note: the range circle (combat_range) drawn by
+        # StaticGbadController stays as is; the real envelope depends on the
+        # target's velocity. See doc/source/concepts/homing_system.rst.
 
         self.n_attacks_left -= 1
         self.time_of_last_shot = time

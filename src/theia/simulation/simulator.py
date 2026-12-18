@@ -6,7 +6,6 @@ import datetime
 import itertools
 import time
 from copy import deepcopy
-from typing import Optional
 
 import numpy as np
 
@@ -26,6 +25,9 @@ from theia.effectors import (
     TooManyInFlightException,
 )
 from theia.radar_equation import calculate_maximum_monostatic_range
+from theia.simulation.actions import Action
+from theia.simulation.controllers.action_controller import ActionController
+from theia.simulation.controllers.controller_group import ControllerGroup
 from theia.simulation.controllers.homing_effector import HomingSystem
 from theia.simulation.controllers.living_controller import LivingController
 from theia.simulation.damage_model import AbstractDamageModel
@@ -34,10 +36,11 @@ from theia.types import (
     AbstractEffector,
     AbstractEventListener,
     AbstractTracker,
-    Controller,
     Entity,
     Event,
     IdProvider,
+    IntelDetection,
+    IntelSensor,
     KillEvent,
     MonostaticRadarDetection,
     MonostaticSensor,
@@ -47,6 +50,7 @@ from theia.types import (
     PetMeasurementModel,
     PetSensor,
     Receiver,
+    SimulationContext,
     SituationalPicture,
     Snapshot,
     Target,
@@ -54,6 +58,7 @@ from theia.types import (
     Trigger,
     VisualDetection,
     VisualSensor,
+    name_and_id,
 )
 
 
@@ -81,8 +86,8 @@ class Simulator(Trigger, AbstractEventListener):
         self,
         pcl_detector: PclDetector,
         pet_detector: PetDetector,
-        blue_controller: Controller,
-        red_controller: Controller,
+        blue_controller: ControllerGroup,
+        red_controller: ControllerGroup,
         blue_tracker: AbstractTracker,
         red_tracker: AbstractTracker,
         start_time: datetime.datetime,
@@ -93,7 +98,7 @@ class Simulator(Trigger, AbstractEventListener):
         listener: AbstractSimulationListener,
         terrain_model: AbstractTerrainModel,
         damage_model: AbstractDamageModel,
-        visual_detector: Optional[VisualDetector] = None,
+        visual_detector: VisualDetector | None = None,
         simulate_clutter: bool = True,
         id_provider: IdProvider | None = None,
         shot_association_tolerance: float = 250.0,
@@ -105,10 +110,12 @@ class Simulator(Trigger, AbstractEventListener):
             PCL Detector
         pet_detector: PetDetector
             PET detector
-        blue_controller: Controller
-            Handles all blue behaviour
-        red_controller: Controller
-            Handles all red behaviour
+        blue_controller: ControllerGroup
+            Handles all blue behaviour. A group, so that projectiles fired by
+            blue can be added to it.
+        red_controller: ControllerGroup
+            Handles all red behaviour. A group, so that projectiles fired by
+            red can be added to it.
         blue_tracker: AbstractTracker
             Tracker that generates the blue situational pictures
             (it detects red targets)
@@ -144,6 +151,14 @@ class Simulator(Trigger, AbstractEventListener):
             if visual_detector is None
             else visual_detector
         )
+        for name, controller in (
+            ("blue_controller", blue_controller),
+            ("red_controller", red_controller),
+        ):
+            if not isinstance(controller, ControllerGroup):
+                raise TypeError(
+                    f"{name} must be a ControllerGroup, not {type(controller).__name__}"
+                )
         self._blue_controller = blue_controller
         self._red_controller = red_controller
         self._blue_tracker = blue_tracker
@@ -164,11 +179,13 @@ class Simulator(Trigger, AbstractEventListener):
         self._blue_monostatic_radars: list[MonostaticSensor] = []
         self._blue_pcl_sensors: list[PclSensor] = []
         self._blue_visual_sensors: list[VisualSensor] = []
+        self._blue_intel_sensors: list[IntelSensor] = []
         self._blue_targets: list[Target] = []
         self._blue_effectors: list[AbstractEffector] = []
         self._red_monostatic_radars: list[MonostaticSensor] = []
         self._red_pcl_sensors: list[PclSensor] = []
         self._red_visual_sensors: list[VisualSensor] = []
+        self._red_intel_sensors: list[IntelSensor] = []
         self._red_targets: list[Target] = []
         self._red_effectors: list[AbstractEffector] = []
         self._blue_pet_receivers: list[Receiver] = []
@@ -180,10 +197,20 @@ class Simulator(Trigger, AbstractEventListener):
         """IDs of PET sensors. Keys are (rx ID, tx ID) tuples."""
         self._id_provider = id_provider if id_provider is not None else IdProvider()
         self._shot_association_tolerance = shot_association_tolerance
+        self._is_stop_requested = False
+        """Whether the simulation is to end at the next iteration."""
+        self._has_ended = False
 
         # Allow external reaction to simulation events.
         # Useful e. g. to expose simulation state to an API.
         self.set_listener(listener)
+
+        # Give the controllers access to this simulation's context.
+        context = SimulationContext(
+            id_provider=self._id_provider, start_time=start_time
+        )
+        self._blue_controller.bind(context)
+        self._red_controller.bind(context)
 
         # Broadcast events to controllers.
         self.register_event_listener(self._blue_controller)
@@ -225,10 +252,29 @@ class Simulator(Trigger, AbstractEventListener):
         return SituationalPicture(
             time=self._t,
             friendly_pet_receivers=self._red_pet_receivers,
-            friendly_radars=self._red_monostatic_radars + self._red_monostatic_radars,
+            friendly_radars=self._red_monostatic_radars + self._red_pcl_sensors,
             friendly_targets=self._red_targets,
             enemy_targets=self._red_tracker.get_tracks(),
         )
+
+    def _root_controller(self, is_blue: bool) -> ControllerGroup:
+        return self._blue_controller if is_blue else self._red_controller
+
+    def assign_action(self, is_blue: bool, action: Action) -> bool:
+        """
+        Give an order to a side.
+
+        Returns
+        -------
+        bool
+            Whether the side accepts actions, i. e. whether it is
+            user-controlled. Whether the action is possible is only decided
+            when it is executed; a rejection is reported as an event.
+        """
+        return self._root_controller(is_blue).assign_action(action)
+
+    def is_user_controlled(self, is_blue: bool) -> bool:
+        return isinstance(self._root_controller(is_blue), ActionController)
 
     def take_snapshot(self) -> Snapshot:
         return Snapshot(
@@ -417,6 +463,36 @@ class Simulator(Trigger, AbstractEventListener):
 
         return detections
 
+    def _calculate_intel_detections(
+        self, is_scanner_blue: bool
+    ) -> list[IntelDetection]:
+        """
+        Calculate intel detections at the current time step.
+        Each intel sensor reports the ground truth of its trajectory's target.
+
+        Parameters
+        ----------
+        is_scanner_blue: bool
+            Whether the scanning part ("hunter") is blue; otherwise it is red
+        """
+        detections: list[IntelDetection] = []
+        sensors = (
+            self._blue_intel_sensors if is_scanner_blue else self._red_intel_sensors
+        )
+        for sensor in sensors:
+            target = sensor.detect(self._t)
+            if target is not None:
+                detections.append(
+                    IntelDetection(
+                        detection_id=self._detection_id,
+                        time=self._t,
+                        target=target,
+                        sigma=sensor.sigma,
+                    )
+                )
+                self._detection_id += 1
+        return detections
+
     def _calculate_visual_detections(self, is_scanner_blue: bool) -> list[PetDetection]:
         """
         Calculate visual detections at the current time step.
@@ -462,6 +538,10 @@ class Simulator(Trigger, AbstractEventListener):
         """
         Execute direct and indirect shots.
         """
+        # TODO: The TextEvents below are created with id=-1 and broadcast via
+        # _broadcast_event, which bypasses on_event. They therefore never get an
+        # ID from the IdProvider (Entity.EVENT) and are not logged. Decide
+        # whether they should go through on_event like all other events.
         firing_effectors = (
             self._blue_firing_effectors if is_blue else self._red_firing_effectors
         )
@@ -510,7 +590,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"No LOS between effector #{effector.id} and target #{target.id}",
+                            text=f"No LOS between effector {name_and_id(effector.name, effector.id)} and target {name_and_id(target.name, target.id)}",
                         )
                     )
                     continue
@@ -519,7 +599,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"Out of range between effector #{effector.id} and target #{target.id}",
+                            text=f"Out of range between effector {name_and_id(effector.name, effector.id)} and target {name_and_id(target.name, target.id)}",
                         )
                     )
                     continue
@@ -528,7 +608,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"Out of ammo effector #{effector.id} and target #{target.id}",
+                            text=f"Out of ammo: effector {name_and_id(effector.name, effector.id)}, target {name_and_id(target.name, target.id)}",
                         )
                     )
                     continue
@@ -537,7 +617,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"Effector #{effector.id} on cooldown",
+                            text=f"Effector {name_and_id(effector.name, effector.id)} on cooldown",
                         )
                     )
                     continue
@@ -547,7 +627,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"Effector #{effector.id} fired on a tracking "
+                            text=f"Effector {name_and_id(effector.name, effector.id)} fired on a tracking "
                             "error - no real target close enough to hit",
                         )
                     )
@@ -556,6 +636,8 @@ class Simulator(Trigger, AbstractEventListener):
                         id=self._id_provider.increment(Entity.EVENT),
                         time=self._t,
                         target_id=target.id,
+                        party=target.info.party,
+                        target_name=target.name,
                     )
                     self._events.append(event)
                     self._broadcast_event(event)
@@ -570,7 +652,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"Out of range between effector #{effector.id} and target #{target.id}",
+                            text=f"Out of range between effector {name_and_id(effector.name, effector.id)} and target {name_and_id(target.name, target.id)}",
                         )
                     )
                     continue
@@ -579,7 +661,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"Out of ammo effector #{effector.id} and target #{target.id}",
+                            text=f"Out of ammo: effector {name_and_id(effector.name, effector.id)}, target {name_and_id(target.name, target.id)}",
                         )
                     )
                     continue
@@ -588,7 +670,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"Effector #{effector.id} on cooldown",
+                            text=f"Effector {name_and_id(effector.name, effector.id)} on cooldown",
                         )
                     )
                     continue
@@ -597,7 +679,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"Effector #{effector.id} already has "
+                            text=f"Effector {name_and_id(effector.name, effector.id)} already has "
                             f"{effector.n_in_flight} projectile(s) in flight",
                         )
                     )
@@ -613,7 +695,7 @@ class Simulator(Trigger, AbstractEventListener):
                         TextEvent(
                             id=-1,
                             time=self._t,
-                            text=f"Effector #{effector.id} launched on a "
+                            text=f"Effector {name_and_id(effector.name, effector.id)} launched on a "
                             "tracking error - no real target close enough "
                             "to associate the track with",
                         )
@@ -627,6 +709,7 @@ class Simulator(Trigger, AbstractEventListener):
                     info=effector.projectile_info,
                     speed=effector.projectile_speed,
                     max_dist=effector.projectile_max_dist,
+                    guidance=deepcopy(effector.projectile_guidance),
                     point=effector.point,
                     rcs=effector.projectile_rcs,
                     effector=projectile,
@@ -647,7 +730,7 @@ class Simulator(Trigger, AbstractEventListener):
                     TextEvent(
                         id=-1,
                         time=self._t,
-                        text=f"Effector #{effector.id} ⤼ Track #{shot.track_id} (projectile #{projectile_id})",
+                        text=f"Effector {name_and_id(effector.name, effector.id)} ⤼ track #{shot.track_id} (projectile {name_and_id(effector.projectile_name, projectile_id)})",
                     )
                 )
             else:
@@ -664,8 +747,14 @@ class Simulator(Trigger, AbstractEventListener):
         """
         start_time = time.time()
 
-        if self._termination_criterion.is_terminated(self.take_snapshot()):
+        if self._has_ended:
+            return False
+
+        if self._is_stop_requested or self._termination_criterion.is_terminated(
+            self.take_snapshot()
+        ):
             self._listener.on_end()
+            self._has_ended = True
             return False
 
         # Reset events.
@@ -694,10 +783,12 @@ class Simulator(Trigger, AbstractEventListener):
         self._blue_monostatic_radars = self._blue_controller.monostatic_sensors
         self._blue_pcl_sensors = self._blue_controller.pcl_sensors
         self._blue_visual_sensors = self._blue_controller.visual_sensors
+        self._blue_intel_sensors = self._blue_controller.intel_sensors
         self._blue_targets = self._blue_controller.targets
         self._red_monostatic_radars = self._red_controller.monostatic_sensors
         self._red_pcl_sensors = self._red_controller.pcl_sensors
         self._red_visual_sensors = self._red_controller.visual_sensors
+        self._red_intel_sensors = self._red_controller.intel_sensors
         self._red_targets = self._red_controller.targets
 
         self._blue_pet_receivers = self._blue_controller.pet_receivers
@@ -754,6 +845,8 @@ class Simulator(Trigger, AbstractEventListener):
         red_pet_detections = self._calculate_pet_detections(is_scanner_blue=False)
         blue_visual_detections = self._calculate_visual_detections(is_scanner_blue=True)
         red_visual_detections = self._calculate_visual_detections(is_scanner_blue=False)
+        blue_intel_detections = self._calculate_intel_detections(is_scanner_blue=True)
+        red_intel_detections = self._calculate_intel_detections(is_scanner_blue=False)
 
         # Track.
         self._blue_tracker.add_detections(
@@ -761,6 +854,7 @@ class Simulator(Trigger, AbstractEventListener):
             blue_pcl_detections,
             blue_pet_detections,
             blue_visual_detections,
+            blue_intel_detections,
             self._id_provider,
         )
         self._red_tracker.add_detections(
@@ -768,6 +862,7 @@ class Simulator(Trigger, AbstractEventListener):
             red_pcl_detections,
             red_pet_detections,
             red_visual_detections,
+            red_intel_detections,
             self._id_provider,
         )
 
@@ -796,6 +891,23 @@ class Simulator(Trigger, AbstractEventListener):
             time.sleep(sleep_time)
 
         return True
+
+    def request_stop(self):
+        """
+        End the simulation at the next iteration, regardless of the
+        termination criterion.
+
+        Thread-safe. The listener's ``on_end`` is called by the next
+        :meth:`advance`.
+        """
+        self._is_stop_requested = True
+
+    def has_ended(self) -> bool:
+        """
+        Whether the simulation is over, i. e. the listener's ``on_end`` has been
+        called (for a ``FileLogger``: the log file has been written).
+        """
+        return self._has_ended
 
     def set_speedup(self, speedup_factor: float):
         self._minimum_seconds_per_step = self._dt.seconds / speedup_factor

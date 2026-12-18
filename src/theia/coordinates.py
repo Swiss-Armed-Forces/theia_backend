@@ -4,6 +4,11 @@ import numba
 import numpy as np
 
 from theia.types import Point, Velocity
+from theia.wgs84 import (
+    cartesian_to_geodetic_impl,
+    geodetic_rate_to_ecef_velocity_impl,
+    geodetic_to_cartesian_impl,
+)
 
 LATLON_BOUNDS = {
     "CH": {"lat": [45.7, 45.9], "lon": [5.7, 10.6]},
@@ -14,84 +19,46 @@ POSITIONS_OF_INTEREST = {
     "Uetliberg": {"lat": 47.349491, "lon": 8.492063, "alt": 856.2037851199802},
 }
 
-# WGS84 ellipsoid parameters.
-_WGS84_A = 6378137.0
-"""Semi-major axis [m]"""
-_WGS84_F = 1.0 / 298.257223563
-"""Flattening"""
-_WGS84_B = _WGS84_A * (1.0 - _WGS84_F)
-"""Semi-minor axis [m]"""
-_WGS84_E2 = _WGS84_F * (2.0 - _WGS84_F)
-"""First eccentricity squared"""
-
-
-@numba.njit
-def _geodetic_to_cartesian_impl(
-    lat: float, lon: float, alt: float
-) -> tuple[float, float, float]:
-    lat_rad = math.radians(lat)
-    lon_rad = math.radians(lon)
-    sin_lat = math.sin(lat_rad)
-    cos_lat = math.cos(lat_rad)
-
-    # Radius of curvature in the prime vertical.
-    N = _WGS84_A / math.sqrt(1.0 - _WGS84_E2 * sin_lat * sin_lat)
-
-    x = (N + alt) * cos_lat * math.cos(lon_rad)
-    y = (N + alt) * cos_lat * math.sin(lon_rad)
-    z = (N * (1.0 - _WGS84_E2) + alt) * sin_lat
-    return x, y, z
-
-
-@numba.njit
-def _cartesian_to_geodetic_impl(
-    x: float, y: float, z: float
-) -> tuple[float, float, float]:
-    p = math.sqrt(x * x + y * y)
-
-    if p < 1e-9:
-        # On (or numerically indistinguishable from) the polar axis:
-        # longitude is undefined and latitude is exactly +/-90 deg, so the
-        # general iterative solution below (which divides by cos(lat) and
-        # p) would blow up. Altitude reduces to a 1-D expression along the
-        # semi-minor axis.
-        lat = math.pi / 2.0 if z >= 0.0 else -math.pi / 2.0
-        alt = abs(z) - _WGS84_B
-        return math.degrees(lat), 0.0, alt
-
-    lon = math.atan2(y, x)
-
-    # Bowring's iterative method (1976): converges to sub-nanometer altitude
-    # accuracy within a handful of Newton-Raphson-like iterations on the
-    # geodetic latitude, for any latitude/altitude. A fixed iteration count
-    # is used (rather than a convergence-check loop) since it's cheap
-    # relative to the trig calls and keeps the function branch-free after
-    # the pole check above. 4 iterations is the minimum that keeps a
-    # comfortable margin against
-    # tests/test_coordinate_transformations_pyproj_reference.py (verified: 4
-    # passes with ~2-5x margin on every tolerance there, 3 fails).
-    lat = math.atan2(z, p * (1.0 - _WGS84_E2))
-    for _ in range(4):
-        sin_lat = math.sin(lat)
-        N = _WGS84_A / math.sqrt(1.0 - _WGS84_E2 * sin_lat * sin_lat)
-        alt = p / math.cos(lat) - N
-        lat = math.atan2(z, p * (1.0 - _WGS84_E2 * N / (N + alt)))
-
-    # Recompute alt against the final converged lat (the alt computed inside
-    # the last loop iteration used the pre-update lat's N).
-    sin_lat = math.sin(lat)
-    N = _WGS84_A / math.sqrt(1.0 - _WGS84_E2 * sin_lat * sin_lat)
-    alt = p / math.cos(lat) - N
-    return math.degrees(lat), math.degrees(lon), alt
-
-
 class CoordinateTransformations:
     @classmethod
     def geodetic_to_cartesian(
         cls, lat: float, lon: float, alt: float
     ) -> tuple[float, float, float]:
-        x, y, z = _geodetic_to_cartesian_impl(lat, lon, alt)
+        x, y, z = geodetic_to_cartesian_impl(lat, lon, alt)
         return float(x), float(y), float(z)
+
+    @staticmethod
+    def geodetic_rate_to_ecef_velocity(
+        lat: float,
+        lon: float,
+        alt: float,
+        lat_rate: float,
+        lon_rate: float,
+        alt_rate: float,
+    ) -> Velocity:
+        """
+        ECEF velocity of a point moving with the given geodetic rates.
+
+        Exact time derivative of `geodetic_to_cartesian` (WGS84).
+
+        Parameters
+        ----------
+        lat, lon, alt: float
+            Current position: latitude [°], longitude [°], altitude [m]
+        lat_rate, lon_rate: float
+            Rate of change of latitude and longitude [° / s]
+        alt_rate: float
+            Rate of change of altitude [m / s]
+
+        Returns
+        -------
+        Velocity
+            Velocity in ECEF coordinates [m / s]
+        """
+        vx, vy, vz = geodetic_rate_to_ecef_velocity_impl(
+            lat, lon, alt, lat_rate, lon_rate, alt_rate
+        )
+        return Velocity(vx=float(vx), vy=float(vy), vz=float(vz))
 
     @classmethod
     def cartesian_to_geodetic(
@@ -101,39 +68,76 @@ class CoordinateTransformations:
         z: float,
     ) -> tuple[float, float, float]:
         """Convert (x, y, z) to (lat, lon, alt)."""
-        lat, lon, alt = _cartesian_to_geodetic_impl(x, y, z)
+        lat, lon, alt = cartesian_to_geodetic_impl(x, y, z)
         return float(lat), float(lon), float(alt)
 
     @staticmethod
-    def velocity_cartesian_to_geodetic(
+    def velocity_ecef_to_neu(
         p: Point,
         velocity: Velocity,
     ) -> tuple[float, float, float]:
-        """Project velocity to latitude, longitude and altitude directions at point p [m / s]"""
-        n_lat = latitude_direction(p)
-        n_lon = longitude_direction(p)
-        n_alt = altitude_direction(p)
+        """
+        Convert an ECEF velocity to local north, east and up components at point p.
+
+        Parameters
+        ----------
+        p: Point
+            Geodetic position at which the local frame is defined
+        velocity: Velocity
+            Velocity in ECEF coordinates [m / s]
+
+        Returns
+        -------
+        tuple[float, float, float]
+            (v_north, v_east, v_up) [m / s]: Projections onto the local
+            geodetic north, east and up (ellipsoid normal) directions.
+            Note the order: north first, not east.
+        """
+        n_north = latitude_direction(p)
+        n_east = longitude_direction(p)
+        n_up = altitude_direction(p)
 
         v = velocity.as_tuple()
 
         return (
-            np.dot(n_lat, v),
-            np.dot(n_lon, v),
-            np.dot(n_alt, v),
+            np.dot(n_north, v),
+            np.dot(n_east, v),
+            np.dot(n_up, v),
         )
 
     @staticmethod
-    def velocity_geodetic_to_cartesian(
+    def velocity_neu_to_ecef(
         p: Point,
-        vlat: float,
-        vlon: float,
-        valt: float,
+        v_north: float,
+        v_east: float,
+        v_up: float,
     ) -> Velocity:
-        n_lat = latitude_direction(p)
-        n_lon = longitude_direction(p)
-        n_alt = altitude_direction(p)
+        """
+        Convert local north, east and up velocity components at point p to ECEF.
 
-        v_cartesian = vlat * n_lat + vlon * n_lon + valt * n_alt
+        Inverse of `velocity_ecef_to_neu`.
+
+        Parameters
+        ----------
+        p: Point
+            Geodetic position at which the local frame is defined
+        v_north: float
+            Velocity along the local geodetic north direction [m / s]
+        v_east: float
+            Velocity along the local east direction [m / s]
+        v_up: float
+            Velocity along the local up direction (ellipsoid normal) [m / s]
+
+        Returns
+        -------
+        Velocity
+            Velocity in ECEF coordinates [m / s]
+        """
+        n_north = latitude_direction(p)
+        n_east = longitude_direction(p)
+        n_up = altitude_direction(p)
+
+        v_cartesian = v_north * n_north + v_east * n_east + v_up * n_up
 
         return Velocity(
             vx=v_cartesian[0],

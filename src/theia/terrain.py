@@ -1,8 +1,10 @@
 import abc
 import functools
+import logging
 import math
 import os
 import re
+from typing import ClassVar
 from rasterio.fill import fillnodata
 
 import numba
@@ -15,12 +17,33 @@ from theia.distance import R_EARTH, haversine
 from theia.types import GeoJSONFeature, Point, Trajectory
 
 
+def _elevation_data_dir() -> str:
+    """
+    Return the directory holding the SRTM ``.hgt`` tiles.
+
+    Raises a ``RuntimeError`` (deliberately not a ``FileNotFoundError``, which
+    ``FillTerrainModel`` treats as a tile outside the data coverage) if the
+    directory is not configured or does not exist, so that a misconfigured
+    machine does not silently run on filled elevations.
+    """
+    if ELEVATION_DATA_DIR is None:
+        raise RuntimeError(
+            "Environment variable THEIA_ELEVATION_DATA_DIR is not set; "
+            "it must point to the directory with the SRTM .hgt tiles."
+        )
+    if not os.path.isdir(ELEVATION_DATA_DIR):
+        raise RuntimeError(
+            f"THEIA_ELEVATION_DATA_DIR={ELEVATION_DATA_DIR!r} is not a directory."
+        )
+    return ELEVATION_DATA_DIR
+
+
 @functools.cache
 def load_hgt_file(lat0: int, lon0: int) -> np.ndarray:
     ns = "N" if lat0 >= 0 else "S"
     ew = "E" if lon0 >= 0 else "W"
     filename = f"{ns}{abs(lat0):02d}{ew}{abs(lon0):03d}.hgt"
-    path = f"{ELEVATION_DATA_DIR}/{filename}"
+    path = f"{_elevation_data_dir()}/{filename}"
     size = os.path.getsize(path)
     dim = int(math.sqrt(size / 2))
     assert dim**2 * 2 == size
@@ -151,7 +174,7 @@ class SrtmTerrainModel(AbstractTerrainModel):
         return lat, lon
 
     def covered_region(self) -> list[GeoJSONFeature]:
-        files = os.listdir(ELEVATION_DATA_DIR)
+        files = os.listdir(_elevation_data_dir())
         hgt_files = [f for f in files if f.endswith(".hgt")]
         rectangles: list[GeoJSONFeature] = []
         for file in hgt_files:
@@ -175,10 +198,19 @@ class FillTerrainModel(AbstractTerrainModel, pydantic.BaseModel):
     child: AbstractTerrainModel
     fill_value: float
 
+    _warned_missing_files: ClassVar[set[str]] = set()
+
     def elevationAt(self, lat, lon):
         try:
             return self.child.elevationAt(lat, lon)
-        except:
+        except FileNotFoundError as e:
+            # Missing tile: fill it, but say so once per tile.
+            if e.filename not in self._warned_missing_files:
+                self._warned_missing_files.add(e.filename)
+                logging.warning(
+                    f"No elevation data at {e.filename}; "
+                    f"using fill value {self.fill_value} m."
+                )
             return self.fill_value
 
     def has_line_of_sight(self, p1: Point, p2: Point) -> bool:
@@ -211,9 +243,15 @@ class ConstantSphereTerrainModel(AbstractTerrainModel):
 
         where d := p2 - p1 and t in [0, 1].
 
-        Taking the minimum of this expression reults in t_min = -p1 * d / d^2.
+        Minimizing |p(t)| over all t results in t_min = -(p1 . d) / |d|^2.
+        Clamping t_min to [0, 1] gives the point of the segment closest to the
+        Earth's center; outside of [0, 1], the line is not part of the segment.
 
         There is a line-of-sight iff p(t_min) is above the terrain altitude.
+        Its altitude is measured above the WGS84 ellipsoid, like the points'
+        altitudes, not above a sphere of radius R_EARTH: at mid latitudes, the
+        two differ by several kilometers. The point closest to the Earth's
+        center is only approximately the lowest point above the ellipsoid.
         """
         alt1 = p1.alt
         alt2 = p2.alt
@@ -225,11 +263,11 @@ class ConstantSphereTerrainModel(AbstractTerrainModel):
         )
 
         d = p2 - p1
-        t_min = -np.dot(p1, d) / np.linalg.norm(d) ^ 2
+        t_min = np.clip(-np.dot(p1, d) / np.dot(d, d), 0.0, 1.0)
         p_min = p1 + t_min * d
-        r = np.linalg.norm(p_min)
+        _, _, alt_min = CoordinateTransformations.cartesian_to_geodetic(*p_min)
 
-        return (alt1 > self.alt) and (alt2 > self.alt) and (r > R_EARTH + self.alt)
+        return (alt1 > self.alt) and (alt2 > self.alt) and (alt_min > self.alt)
 
 
 class FlatEarthTerrainModel(AbstractTerrainModel):
@@ -429,6 +467,7 @@ def trajectory_intersects_terrain(
         Maximum distance between two sampled points [m].
     """
     n_nodes = len(trajectory.times)
+    timestamps = [t.timestamp() for t in trajectory.times]
     for i in range(n_nodes):
         if terrain.elevationAt(
             trajectory.lats[i], trajectory.lons[i]
@@ -446,11 +485,14 @@ def trajectory_intersects_terrain(
         )
         vertical = trajectory.alts[i + 1] - trajectory.alts[i]
         n_steps = math.ceil(math.hypot(horizontal, vertical) / step_m)
-        dt = trajectory.times[i + 1] - trajectory.times[i]
-        for k in range(1, n_steps):
-            target = trajectory(trajectory.times[i] + dt * (k / n_steps))
-            if target is not None and terrain.elevationAt(
-                target.lat, target.lon
-            ) >= target.alt:
+        if n_steps < 2:
+            continue
+        dt = timestamps[i + 1] - timestamps[i]
+        sample_times = timestamps[i] + dt * (np.arange(1, n_steps) / n_steps)
+        # Keep .tolist(): iterating the array directly creates a row array and
+        # three np.float64 scalars per point, and elevationAt is slower on
+        # np.float64 than on float. That made this loop ~2.4x slower.
+        for lat, lon, alt in trajectory.positions_at(sample_times).tolist():
+            if terrain.elevationAt(lat, lon) >= alt:
                 return True
     return False

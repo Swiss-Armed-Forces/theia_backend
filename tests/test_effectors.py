@@ -12,6 +12,7 @@ from theia.effectors import (
     OutOfRangeException,
     TooManyInFlightException,
 )
+from theia.guidance_law import ProportionalNavigation
 from theia.terrain import SrtmTerrainModel
 from theia.types import (
     ConstantRcsModel,
@@ -186,6 +187,18 @@ class IndirectEffectorTest(unittest.TestCase):
         }
         defaults.update(overrides)
         return IndirectFireEffector(**defaults)
+
+    def test_projectile_guidance_defaults_to_proportional_navigation_gain_4(self):
+        # Existing scenarios do not set the field and must stay valid.
+        effector = self._make_effector()
+
+        self.assertEqual(effector.projectile_guidance, ProportionalNavigation(gain=4.0))
+
+    def test_default_projectile_guidance_is_not_shared_between_effectors(self):
+        first = self._make_effector()
+        second = self._make_effector()
+
+        self.assertIsNot(first.projectile_guidance, second.projectile_guidance)
 
     def test_too_far_away(self):
         effector = self._make_effector(combat_range=10_000)
@@ -465,6 +478,47 @@ class InFlightCapTest(unittest.TestCase):
 
         self.assertEqual(effector.n_attacks_left, n_attacks_before)
         self.assertEqual(effector.time_of_last_shot, time_of_last_shot_before)
+
+
+class ShotMessageTest(unittest.TestCase):
+    """
+    A shot reports the attacks its shooter had left right after that shot,
+    not the shooter's current count: the message of an event is only
+    rendered later (e.g. by the server).
+    """
+
+    _make_effector = InFlightCapTest._make_effector
+    _target = InFlightCapTest._target
+
+    def test_indirect_shot_keeps_attacks_left_at_launch(self):
+        effector = self._make_effector(max_in_flight=2, n_attacks_left=5)
+        first = effector.fire(self._target(), t0)
+        second = effector.fire(self._target(), t0)
+
+        self.assertEqual(effector.n_attacks_left, 3)
+        self.assertEqual(first.n_attacks_left_after, 4)
+        self.assertEqual(second.n_attacks_left_after, 3)
+        self.assertIn("[4 attacks left afterwards]", str(first))
+        self.assertIn("[3 attacks left afterwards]", str(second))
+
+    def test_direct_shot_keeps_attacks_left_at_shot(self):
+        effector = DirectFireEffector(
+            id=1,
+            point=p_uetliberg,
+            combat_range=100_000,
+            n_attacks_left=3,
+            name="",
+            terrain=srtm,
+            cadence=float("inf"),
+        )
+        first = effector.fire(self._target(), t0)
+        second = effector.fire(self._target(), t0)
+
+        self.assertEqual(effector.n_attacks_left, 1)
+        self.assertEqual(first.n_attacks_left_after, 2)
+        self.assertEqual(second.n_attacks_left_after, 1)
+        self.assertIn("[2 attacks left afterwards]", str(first))
+        self.assertIn("[1 attacks left afterwards]", str(second))
 
 
 if __name__ == "__main__":

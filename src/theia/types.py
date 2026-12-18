@@ -1,20 +1,26 @@
 from __future__ import annotations
 
 import abc
+import bisect
 import datetime
 import enum
+import math
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import numpy as np
 import pydantic
 import scipy.constants as sc
 import shapely
 from matplotlib import pyplot as plt
-from scipy.interpolate import BSpline, CubicSpline, make_interp_spline
+from scipy.interpolate import CubicSpline
 
-from theia.config import UNKNOWN_ID
+from theia.config import INTEL_DETECTION_SIGMA, UNKNOWN_ID
 from theia.util import from_dB
+from theia.wgs84 import geodetic_rate_to_ecef_velocity_impl
+
+if TYPE_CHECKING:
+    from theia.simulation.actions import Action
 
 
 class TargetCategory(enum.Enum):
@@ -33,6 +39,26 @@ class TargetCategory(enum.Enum):
     INTERMEDIATE_RANGE_BALLISTIC_MISSILE = "INTERMEDIATE_RANGE_BALLISTIC_MISSILE"
     CRUISE_MISSILE = "CRUISE_MISSILE"
     FIGHTER_JET = "FIGHTER_JET"
+
+
+AIRBORNE_CATEGORIES: frozenset[TargetCategory] = frozenset(
+    {
+        TargetCategory.INTERCEPTOR,
+        TargetCategory.DRONE_CLASS_I,
+        TargetCategory.DRONE_CLASS_II,
+        TargetCategory.DRONE_CLASS_III,
+        TargetCategory.SHORT_RANGE_BALLISTIC_MISSILE,
+        TargetCategory.MEDIUM_RANGE_BALLISTIC_MISSILE,
+        TargetCategory.INTERMEDIATE_RANGE_BALLISTIC_MISSILE,
+        TargetCategory.CRUISE_MISSILE,
+        TargetCategory.FIGHTER_JET,
+    }
+)
+"""
+Categories whose entities are airborne by default.
+
+Used to derive `TargetInfo.is_airborne` when it is not given explicitly.
+"""
 
 
 class Party(enum.Enum):
@@ -88,6 +114,24 @@ class TargetInfo(pydantic.BaseModel):
     tags: frozenset[str] = frozenset()
     """Mission- or controller-specific information."""
     party: Party = Party.UNKNOWN
+    is_airborne: bool
+    """
+    Whether the entity is currently in the air.
+
+    The category alone is not enough: e.g. a fighter jet on the ground is not
+    airborne. Defaults to membership of `category` in `AIRBORNE_CATEGORIES`.
+    """
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _default_is_airborne(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "is_airborne" in data:
+            return data
+        try:
+            category = TargetCategory(data.get("category", TargetCategory.UNKNOWN))
+        except ValueError:
+            return data  # Let the field validation report the invalid category.
+        return {**data, "is_airborne": category in AIRBORNE_CATEGORIES}
 
     @pydantic.field_validator("sidc_template")
     @classmethod
@@ -264,12 +308,16 @@ class Point(pydantic.BaseModel):
 
 
 class Velocity(pydantic.BaseModel):
+    """
+    Velocity in Earth-centred, Earth-fixed (ECEF, WGS84) coordinates.
+    """
+
     vx: float
-    """Velocity in Cartesian x-direction [m/s]"""
+    """Velocity along the ECEF x-axis [m/s]"""
     vy: float
-    """Velocity in Cartesian y-direction [m/s]"""
+    """Velocity along the ECEF y-axis [m/s]"""
     vz: float
-    """Velocity in Cartesian z-direction [m/s]"""
+    """Velocity along the ECEF z-axis [m/s]"""
 
     @property
     def speed(self) -> float:
@@ -379,12 +427,12 @@ class Transmitter(pydantic.BaseModel):
     """
     Fraction in [0, 1] of the transmission power radiated by the antenna.
     """
-    vertical_attenuation: Optional[AttenuationModel] = None
+    vertical_attenuation: AttenuationModel | None = None
     """
     Interpolate the attenuation diagram for elevation angles in [-pi/2, pi/2]
     given in [rad].
     """
-    horizontal_attenuation: Optional[AttenuationModel] = None
+    horizontal_attenuation: AttenuationModel | None = None
     """
     Interpolate the attenuation diagram for azimuth angles in [0, 2pi]
     given in [rad].
@@ -418,6 +466,11 @@ antenna height     = {self.antenna_height} m\
     def alt(self) -> float:
         """Altitude (meters above sea level) [m]"""
         return self.point.alt
+
+    @property
+    def antenna_point(self) -> Point:
+        """Coordinates of the antenna, i. e. ``point`` raised by ``antenna_height``"""
+        return Point(lat=self.lat, lon=self.lon, alt=self.alt + self.antenna_height)
 
     @property
     def processing_gain(self) -> float:
@@ -496,12 +549,12 @@ class Receiver(pydantic.BaseModel):
     """
     Fraction in [0, 1] of the transmission power radiated by the antenna.
     """
-    vertical_attenuation: Optional[AttenuationModel] = None
+    vertical_attenuation: AttenuationModel | None = None
     """
     Interpolate the attenuation diagram for elevation angles in [-pi/2, pi/2]
     given in [rad].
     """
-    horizontal_attenuation: Optional[AttenuationModel] = None
+    horizontal_attenuation: AttenuationModel | None = None
     """
     Interpolate the attenuation diagram for azimuth angles in [0, 2pi]
     given in [rad].
@@ -535,6 +588,11 @@ antenna height                    = {self.antenna_height} m\
     def alt(self) -> float:
         """Altitude (meters above sea level) [m]"""
         return self.point.alt
+
+    @property
+    def antenna_point(self) -> Point:
+        """Coordinates of the antenna, i. e. ``point`` raised by ``antenna_height``"""
+        return Point(lat=self.lat, lon=self.lon, alt=self.alt + self.antenna_height)
 
     def antenna_gain(self, frequency: float) -> float:
         """
@@ -591,7 +649,26 @@ class VisualSensor(AbstractSensor):
     """Detection range [m]"""
 
 
-Sensor = MonostaticSensor | PclSensor | PetSensor | VisualSensor
+class IntelSensor(pydantic.BaseModel):
+    """A sensor that knows a target's trajectory and reports its ground truth."""
+
+    id: int
+    trajectory: Trajectory
+    sigma: float = INTEL_DETECTION_SIGMA
+    """Positional uncertainty (standard deviation) of the target [m]."""
+
+    @pydantic.model_validator(mode="after")
+    def _validate_positive_sigma(self):
+        if self.sigma <= 0:
+            raise ValueError("Sigma must be positive")
+        return self
+
+    def detect(self, time: datetime.datetime) -> Target | None:
+        """Return the target's ground truth without uncertainty at `time` (None outside the trajectory's span)."""
+        return self.trajectory(time)
+
+
+Sensor = MonostaticSensor | PclSensor | PetSensor | VisualSensor | IntelSensor
 
 
 class Target(pydantic.BaseModel):
@@ -615,8 +692,9 @@ class Target(pydantic.BaseModel):
     """Coordinates"""
     cross_section_model: ConstantRcsModel
     velocity: Velocity
-    receiver: Optional[Receiver] = None
-    transmitter: Optional[Transmitter] = None
+    """Velocity in ECEF coordinates"""
+    receiver: Receiver | None = None
+    transmitter: Transmitter | None = None
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -663,7 +741,69 @@ class Target(pydantic.BaseModel):
         )
 
 
+class _CubicSplineEvaluator:
+    """
+    Evaluates a `CubicSpline`, fast for both single points and arrays.
+
+    `CubicSpline.__call__` costs ~2 us per scalar evaluation, mostly in input
+    handling. `__call__` evaluates the same piecewise polynomials in plain
+    Python, summing the terms in the same order as scipy, so the results are
+    bit-identical. Out-of-range points are extrapolated from the first or
+    last piece, as with `extrapolate=True`. `many` delegates to scipy, which
+    is fast for arrays, and returns NaN for out-of-range points instead.
+    """
+
+    __slots__ = ("_spline", "_x", "_coefficients", "_last_piece")
+
+    def __init__(self, spline: CubicSpline):
+        self._spline = spline
+        self._x: list[float] = spline.x.tolist()
+        # Per piece, per dimension: (c0, c1, c2, c3) of
+        # c0 * s^3 + c1 * s^2 + c2 * s + c3, with s = x - x_piece_start.
+        self._coefficients: list[list[tuple[float, float, float, float]]] = [
+            list(zip(*piece)) for piece in np.moveaxis(spline.c, 1, 0).tolist()
+        ]
+        self._last_piece = len(self._coefficients) - 1
+
+    def __call__(self, x: float) -> list[float]:
+        i = min(max(bisect.bisect_right(self._x, x) - 1, 0), self._last_piece)
+        s = x - self._x[i]
+        s2 = s * s
+        s3 = s2 * s
+        return [
+            c3 + c2 * s + c1 * s2 + c0 * s3 for c0, c1, c2, c3 in self._coefficients[i]
+        ]
+
+    def with_derivative(self, x: float) -> tuple[list[float], list[float]]:
+        """Values and first derivatives at `x`, extrapolated like `__call__`."""
+        i = min(max(bisect.bisect_right(self._x, x) - 1, 0), self._last_piece)
+        s = x - self._x[i]
+        s2 = s * s
+        s3 = s2 * s
+        coefficients = self._coefficients[i]
+        values = [c3 + c2 * s + c1 * s2 + c0 * s3 for c0, c1, c2, c3 in coefficients]
+        derivatives = [
+            c2 + 2.0 * c1 * s + 3.0 * c0 * s2 for c0, c1, c2, _ in coefficients
+        ]
+        return values, derivatives
+
+    def many(self, x: np.ndarray) -> np.ndarray:
+        """
+        Values at all points in `x`, shape (len(x), number of dimensions).
+
+        Rows for points outside the spline's range are NaN.
+        """
+        return self._spline(x, extrapolate=False)
+
+
 class Trajectory(pydantic.BaseModel):
+    """
+    Path of a target, interpolated with a cubic spline in geodetic coordinates.
+
+    The velocity is not stored: `__call__` derives it from the time derivative
+    of the position spline, so it is always consistent with the positions.
+    """
+
     target_id: int
     target_info: TargetInfo
     times: list[datetime.datetime]
@@ -674,15 +814,9 @@ class Trajectory(pydantic.BaseModel):
     """Longitude coordinates [°]"""
     alts: list[float]
     """Altitude coordinates [m above sea level]"""
-    vxs: list[float]
-    """Velocity components along Cartesian x-coordinate [m / s]"""
-    vys: list[float]
-    """Velocity components along Cartesian y-coordinate [m / s]"""
-    vzs: list[float]
-    """Velocity components along Cartesian z-coordinate [m / s]"""
     cross_section_model: ConstantRcsModel
 
-    _spline: CubicSpline = pydantic.PrivateAttr()
+    _spline: _CubicSplineEvaluator = pydantic.PrivateAttr()
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -700,9 +834,6 @@ class Trajectory(pydantic.BaseModel):
             len(self.times) != len(self.lats)
             or len(self.times) != len(self.lons)
             or len(self.times) != len(self.alts)
-            or len(self.times) != len(self.vxs)
-            or len(self.times) != len(self.vys)
-            or len(self.times) != len(self.vzs)
         ):
             raise ValueError("Properties are not of same length")
         return self
@@ -725,22 +856,26 @@ class Trajectory(pydantic.BaseModel):
                 self.lats,
                 self.lons,
                 self.alts,
-                self.vxs,
-                self.vys,
-                self.vzs,
             ],
             axis=1,
         )
-        self._spline = CubicSpline(x, y, extrapolate=True)
+        self._spline = _CubicSplineEvaluator(CubicSpline(x, y, extrapolate=True))
         return self
 
     def __call__(self, t: datetime.datetime) -> Target | None:
+        """
+        Target at time `t` (None outside the trajectory's span).
+
+        The target's ECEF velocity is the exact time derivative of the
+        interpolated position.
+        """
         if t < self.times[0] or t > self.times[-1]:
             return None
-        y = self._spline(t.timestamp())
-        if np.isnan(y).any():
+        y, dy = self._spline.with_derivative(t.timestamp())
+        if any(map(math.isnan, y)) or any(map(math.isnan, dy)):
             return None
-        lat, lon, alt, vx, vy, vz = y
+        lat, lon, alt = y
+        vx, vy, vz = geodetic_rate_to_ecef_velocity_impl(lat, lon, alt, *dy)
         return Target(
             id=self.target_id,
             is_stationary=False,
@@ -754,6 +889,28 @@ class Trajectory(pydantic.BaseModel):
             velocity=Velocity(vx=vx, vy=vy, vz=vz),
         )
 
+    def positions_at(self, timestamps: np.ndarray) -> np.ndarray:
+        """
+        Interpolated positions at many times at once.
+
+        Much faster than calling the trajectory for each time when only the
+        position is needed. Like `__call__`, which returns None for times
+        outside the trajectory, it rejects those times: their rows are NaN.
+
+        Parameters
+        ----------
+        timestamps: np.ndarray
+            POSIX timestamps [s], as returned by `datetime.timestamp()`.
+
+        Returns
+        -------
+        np.ndarray
+            Shape (len(timestamps), 3): latitude [°], longitude [°] and
+            altitude [m above sea level] per time; NaN for times outside the
+            trajectory.
+        """
+        return self._spline.many(timestamps)
+
     def __eq__(self, other) -> bool:
         if not isinstance(other, Trajectory):
             return NotImplemented
@@ -763,9 +920,6 @@ class Trajectory(pydantic.BaseModel):
             and (self.lats == other.lats)
             and (self.lons == other.lons)
             and (self.alts == other.alts)
-            and (self.vxs == other.vxs)
-            and (self.vys == other.vys)
-            and (self.vzs == other.vzs)
         )
 
     def to_geojson(self) -> shapely.geometry.LineString:
@@ -794,9 +948,6 @@ class Trajectory(pydantic.BaseModel):
             lats=[target.lat for _ in times],
             lons=[target.lon for _ in times],
             alts=[target.alt for _ in times],
-            vxs=[target.velocity.vx for _ in times],
-            vys=[target.velocity.vy for _ in times],
-            vzs=[target.velocity.vz for _ in times],
             cross_section_model=target.cross_section_model,
         )
 
@@ -831,9 +982,6 @@ class Trajectory(pydantic.BaseModel):
             lats=self.lats[i_start:i_stop],
             lons=self.lons[i_start:i_stop],
             alts=self.alts[i_start:i_stop],
-            vxs=self.vxs[i_start:i_stop],
-            vys=self.vys[i_start:i_stop],
-            vzs=self.vzs[i_start:i_stop],
             cross_section_model=self.cross_section_model,
         )
 
@@ -918,6 +1066,21 @@ class VisualDetection(pydantic.BaseModel):
     """Date and time at which the detection takes place."""
     sensor: VisualSensor
     target: Target
+
+
+class IntelDetection(pydantic.BaseModel):
+    detection_id: int
+    time: datetime.datetime
+    """Date and time at which the detection takes place."""
+    target: Target
+    sigma: float
+    """Spatial uncertainty (standard deviation) [m]"""
+
+    @pydantic.model_validator(mode="after")
+    def _validate_positive_sigma(self):
+        if self.sigma <= 0:
+            raise ValueError("Sigma must be positive")
+        return self
 
 
 class RcsModel(abc.ABC):
@@ -1345,6 +1508,11 @@ class TheiaException(Exception):
     pass
 
 
+def name_and_id(name: str, id: int | str) -> str:
+    """Label of an entity in event texts: ``Name (#id)``, or ``#id`` without a name."""
+    return f"{name} (#{id})" if name else f"#{id}"
+
+
 class Event(pydantic.BaseModel):
     id: int
     """Unique event ID"""
@@ -1357,22 +1525,121 @@ class TextEvent(Event):
 
 
 class TrackInitEvent(Event):
-    """Fired when a new track is initialized."""
+    """
+    Fired when a new track is initialized.
+    """
 
-    target_id: int
-    """ID of the target for whom a track is initiated"""
     track_id: int
     """ID of the track"""
 
     def __str__(self) -> str:
-        return f"Track (ID {self.track_id}) initialized for target {self.target_id}"
+        return f"Track #{self.track_id} initialized"
 
 
 class KillEvent(Event):
     target_id: int
+    party: Party
+    """Side the killed target belongs to (the victim's party)"""
+    target_name: str = ""
+    """Name of the killed target; empty if it has none (or in logs written before)"""
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _from_legacy_log(cls, data: Any) -> Any:
+        # Logs written before kill events carried a party lack this field.
+        if isinstance(data, dict) and "party" not in data:
+            data = {**data, "party": Party.UNKNOWN}
+        return data
 
     def __str__(self) -> str:
-        return f"Target {self.target_id} 💀"
+        return f"{name_and_id(self.target_name, self.target_id)} 💀"
+
+
+class ShipmentEvent(Event):
+    """Base class of the events of a shipment of stock between two camp sites."""
+
+    party: Party
+    """Side that owns the shipment"""
+    shipment_id: int
+    source_site_id: int
+    source_site_name: str
+    target_site_id: int
+    target_site_name: str
+    count: int
+    """Number of rounds shipped"""
+
+    def _describe(self) -> str:
+        return (
+            f"[{self.party.value}] shipment #{self.shipment_id} of {self.count} "
+            f"rounds from {name_and_id(self.source_site_name, self.source_site_id)} "
+            f"to {name_and_id(self.target_site_name, self.target_site_id)}"
+        )
+
+
+class ShipmentDepartedEvent(ShipmentEvent):
+    """Fired when a shipment has broken camp and leaves its source site."""
+
+    def __str__(self) -> str:
+        return f"{self._describe()} departed"
+
+
+class ShipmentArrivedEvent(ShipmentEvent):
+    """Fired when a shipment arrives at its (intact) target site."""
+
+    n_ammo: int
+    """Rounds in stock at the target site after the arrival"""
+
+    def __str__(self) -> str:
+        return f"{self._describe()} arrived: {self.n_ammo} rounds in stock"
+
+
+class ShipmentLostEvent(ShipmentEvent):
+    """
+    Fired when a shipment of stock is lost because a camp site is destroyed.
+
+    This happens if the source site is destroyed while the shipment is still
+    breaking camp, or if the shipment arrives at a destroyed target site. The
+    shipment's rounds (``count``) are lost.
+    """
+
+    destroyed_site_id: int
+    """ID of the destroyed camp site: either ``source_site_id`` or ``target_site_id``"""
+
+    @property
+    def destroyed_site_name(self) -> str:
+        if self.destroyed_site_id == self.source_site_id:
+            return self.source_site_name
+        return self.target_site_name
+
+    def __str__(self) -> str:
+        return (
+            f"[{self.party.value}] shipment #{self.shipment_id} lost: "
+            f"{self.count} rounds, camp site "
+            f"{name_and_id(self.destroyed_site_name, self.destroyed_site_id)} "
+            "is destroyed"
+        )
+
+
+class StockLostEvent(Event):
+    """
+    Fired when a camp site with stock is destroyed: its stock is lost.
+
+    The kill itself is a ``KillEvent``; shipments that were still breaking camp
+    at the site are reported as ``ShipmentLostEvent``s.
+    """
+
+    party: Party
+    """Side that owned the stock"""
+    site_id: int
+    site_name: str
+    count: int
+    """Number of rounds lost"""
+
+    def __str__(self) -> str:
+        return (
+            f"[{self.party.value}] {self.count} rounds in stock lost: camp site "
+            f"{name_and_id(self.site_name, self.site_id)} is destroyed"
+        )
 
 
 class TimerEvent(Event):
@@ -1426,7 +1693,13 @@ class AbstractEffector:
     """Number of attacks the effector has left"""
     cadence: float
     """Number of attacks per second"""
-    time_of_last_shot: Optional[datetime.datetime] = field(default=None, kw_only=True)
+    time_of_last_shot: datetime.datetime | None = field(default=None, kw_only=True)
+    self_destructs: bool = field(default=False, kw_only=True)
+    """
+    Whether the effector's carrier is destroyed by its own shot (e. g.
+    interceptors, one-way drones). Set by the controller that implements the
+    self-destruction.
+    """
 
     def __post_init__(self):
         super().__init__()
@@ -1449,9 +1722,19 @@ class AbstractEffector:
 class DirectShot(Event):
     shooter: AbstractEffector
     target: Target
+    n_attacks_left_after: int | None = None
+    """
+    Number of attacks the shooter has left after this shot.
+    """
+
+    @pydantic.model_validator(mode="after")
+    def _record_attacks_left(self) -> DirectShot:
+        if self.n_attacks_left_after is None:
+            self.n_attacks_left_after = self.shooter.n_attacks_left
+        return self
 
     def __str__(self) -> str:
-        return f"[SHOT] {self.shooter.name} 🞋 {self.target.name} (ID {self.target.id}) [{self.shooter.n_attacks_left} attacks left afterwards]"
+        return f"[SHOT] {name_and_id(self.shooter.name, self.shooter.id)} 🞋 {name_and_id(self.target.name, self.target.id)} [{self.n_attacks_left_after} attacks left afterwards]"
 
 
 class IndirectShot(DirectShot):
@@ -1462,7 +1745,7 @@ class IndirectShot(DirectShot):
     """
 
     def __str__(self) -> str:
-        return f"[LAUNCH] {self.shooter.name} ({self.projectile.name}) 🞋 {self.target.name} (ID {self.target.id}) [{self.shooter.n_attacks_left} attacks left afterwards]"
+        return f"[LAUNCH] {name_and_id(self.shooter.name, self.shooter.id)} ({self.projectile.name}) 🞋 {name_and_id(self.target.name, self.target.id)} [{self.n_attacks_left_after} attacks left afterwards]"
 
 
 Shot = DirectShot | IndirectShot
@@ -1495,6 +1778,20 @@ class GeoJSONMultiPolygon(pydantic.BaseModel):
             ]
         )
 
+    @classmethod
+    def merge(cls, features: list[GeoJSONFeature]) -> "GeoJSONMultiPolygon":
+        """Collect the polygons of `features` into a single multi-polygon."""
+        coordinates: list[list[list[list[float]]]] = []
+        for feature in features:
+            geometry = feature.geometry
+            # A polygon's coordinates are a single polygon, whereas a
+            # multi-polygon's coordinates are already a list of polygons.
+            if isinstance(geometry, GeoJSONPolygon):
+                coordinates.append(geometry.coordinates)
+            else:
+                coordinates.extend(geometry.coordinates)
+        return cls(coordinates=coordinates)
+
 
 GeoJSONGeometry = GeoJSONPolygon | GeoJSONMultiPolygon
 
@@ -1519,6 +1816,26 @@ class GeoJSONFeature(pydantic.BaseModel):
         return cls(geometry=geometry, properties=properties)
 
 
+class GeoJSONKind(str, enum.Enum):
+    """What a `GeoJSONAnnotation` depicts."""
+
+    SENSOR_RANGE = "SENSOR_RANGE"
+    EFFECTOR_RANGE = "EFFECTOR_RANGE"
+    OTHER = "OTHER"
+
+
+class GeoJSONAnnotation(pydantic.BaseModel):
+    """A GeoJSON feature with the meta-information needed to display it."""
+
+    id: str
+    """Stable identifier, unique among the annotations of a side"""
+    feature: GeoJSONFeature
+    kind: GeoJSONKind = GeoJSONKind.OTHER
+    target_ids: list[int] = []
+    """IDs of the targets this annotation belongs to, as in `/ground_truth`"""
+    hover_text: str | None = None
+
+
 class Controller(
     AbstractEventListener,
     Trigger,
@@ -1529,8 +1846,38 @@ class Controller(
     targets: list[Target] = []
     pet_receivers: list[Receiver] = []
     visual_sensors: list[VisualSensor] = []
+    intel_sensors: list[IntelSensor] = []
     firing_effectors: list[tuple[AbstractEffector, Point]] = []
-    geojson: dict[str, list[GeoJSONFeature]] = {}
+    geojson: list[GeoJSONAnnotation] = []
+
+    _simulation_context: SimulationContext | None = pydantic.PrivateAttr(default=None)
+
+    def bind(self, context: SimulationContext):
+        """
+        Bind this controller to the simulation it runs in.
+
+        Called by the `Simulator` on its root controllers. Controllers that
+        hold child controllers must override this method and bind their
+        children, too.
+        """
+        self._simulation_context = context
+
+    @property
+    def simulation_context(self) -> SimulationContext:
+        """
+        Context of the simulation this controller runs in.
+
+        Raises
+        ------
+        TheiaException
+            If the controller has not been bound to a simulation yet.
+        """
+        if self._simulation_context is None:
+            raise TheiaException(
+                f"{type(self).__name__} is not bound to a simulation; "
+                "see Controller.bind"
+            )
+        return self._simulation_context
 
     @abc.abstractmethod
     def update(
@@ -1539,6 +1886,17 @@ class Controller(
         dt: datetime.timedelta,
     ):
         raise NotImplementedError()
+
+    def assign_action(self, action: Action) -> bool:
+        """
+        Give an order to this controller.
+
+        Returns
+        -------
+        bool
+            Whether this controller supports actions.
+        """
+        return False
 
 
 class Snapshot(pydantic.BaseModel):
@@ -1564,9 +1922,10 @@ class Track(pydantic.BaseModel):
     """
     inactive_time: datetime.timedelta
 
-    _times: list[float] = pydantic.PrivateAttr()
+    _times: np.ndarray = pydantic.PrivateAttr()
+    """Timestamps of the states [s]"""
     _y: np.ndarray = pydantic.PrivateAttr()
-    _f: BSpline = pydantic.PrivateAttr()
+    """States as an (n, 6) array"""
 
     def __init__(
         self,
@@ -1581,15 +1940,50 @@ class Track(pydantic.BaseModel):
             states=states,
             inactive_time=inactive_time,
         )
+        self._set_interpolation(
+            np.array([time.timestamp() for time, _ in self.states]),
+            np.array([state for _, state in self.states], dtype=np.float64),
+        )
 
-        self._times = []
-        self._y = np.empty((len(self.states), 6), dtype=np.float64)
+    @classmethod
+    def from_arrays(
+        cls,
+        id: str,
+        target_info: TargetInfo,
+        times: list[datetime.datetime],
+        timestamps: np.ndarray,
+        y: np.ndarray,
+        inactive_time: datetime.timedelta = datetime.timedelta(seconds=30),
+    ) -> Track:
+        """
+        Fast construction for trusted producers (e. g. trackers): the fields
+        are not validated by pydantic.
 
-        for i, (time, state) in enumerate(self.states):
-            self._times.append(time.timestamp())
-            self._y[i, :] = state
+        Parameters
+        ----------
+        times: list[datetime.datetime]
+            Times of the states
+        timestamps: np.ndarray
+            The same times as POSIX timestamps [s]
+        y: np.ndarray
+            States as an (n, 6) array, in the coordinate order of ``states``
+        """
+        track = cls.model_construct(
+            id=id,
+            target_info=target_info,
+            states=list(zip(times, y.tolist(), strict=True)),
+            inactive_time=inactive_time,
+        )
+        track._set_interpolation(timestamps, y)
+        return track
 
-        self._f = make_interp_spline(self._times, self._y, k=1)
+    def _set_interpolation(self, timestamps: np.ndarray, y: np.ndarray):
+        if len(timestamps) < 2:
+            raise ValueError("A track needs at least two states")
+        if not np.all(np.diff(timestamps) > 0):
+            raise ValueError("The times of a track must be strictly increasing")
+        self._times = timestamps
+        self._y = y
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -1607,14 +2001,22 @@ class Track(pydantic.BaseModel):
 
     def __call__(self, time: datetime.datetime) -> np.ndarray:
         """
-        Return the 6-dimensional estimated state in ECEF space at the given time
+        Return the 6-dimensional estimated state in ECEF space at the given time,
+        interpolated linearly between the states. After the last state, the
+        last segment is extrapolated for at most ``inactive_time``.
 
         Coordinate order:
         x, vx, y, vy, z, vz
         """
+        times, y = self._times, self._y
         t = time.timestamp()
-        t = min(t, self._times[-1] + self.inactive_time.total_seconds())
-        return self._f(t)
+        t = min(t, times[-1] + self.inactive_time.total_seconds())
+        # Piecewise linear; before the first and after the last state, the
+        # first and last segment are extrapolated.
+        i = int(np.searchsorted(times, t, side="right")) - 1
+        i = min(max(i, 0), len(times) - 2)
+        t0, t1 = times[i], times[i + 1]
+        return ((t1 - t) * y[i] + (t - t0) * y[i + 1]) / (t1 - t0)
 
     class Config:
         arbitrary_types_allowed = True
@@ -1631,6 +2033,7 @@ class Entity(enum.Enum):
     SENSOR = 7
     TRANSMITTER = 8
     RECEIVER = 9
+    CAMP_SITE = 10
 
 
 class IdProvider:
@@ -1650,10 +2053,11 @@ class IdProvider:
             Entity.SENSOR: 0,
             Entity.TRANSMITTER: 0,
             Entity.RECEIVER: 0,
+            Entity.CAMP_SITE: 0,
         }
         self._names = {}
         self._used_ids: dict[Entity, set[int]] = {
-            e: set([]) for e in self._free_ids.keys()
+            e: set() for e in self._free_ids
         }
 
     def increment(self, entity: Entity, name: str = "") -> int:
@@ -1677,6 +2081,31 @@ class IdProvider:
         self._free_ids[entity] = max(self._free_ids[entity], id + 1)
 
 
+@dataclass(frozen=True)
+class SimulationContext:
+    """
+    Context of a running simulation that controllers may use.
+
+    The `Simulator` binds its context to its root controllers (see
+    `Controller.bind`), so every controller sees the context of the
+    simulation it runs in. The context is not part of a controller's
+    serialised state.
+    """
+
+    id_provider: IdProvider
+    """The simulation's identity provider."""
+    start_time: datetime.datetime
+    """Simulation time at which the simulation starts."""
+
+    def __deepcopy__(self, memo) -> SimulationContext:
+        # Do not copy a SimulationContext.
+        # This function might be called when a Controller is deep-copied, which
+        # would destroy the bindings e. g. of the IdProvider.
+        # A copied IdProvider would hand out IDs that are already in use.
+        # Therefore, a SimulationContext cannot be deepcopied.
+        return self
+
+
 class AbstractTracker(abc.ABC, Trigger):
     @abc.abstractmethod
     def add_detections(
@@ -1685,6 +2114,7 @@ class AbstractTracker(abc.ABC, Trigger):
         pcl_detections: list[PclDetection],
         pet_detections: list[PetDetection],
         visual_detections: list[VisualDetection],
+        intel_detections: list[IntelDetection],
         id_provider: IdProvider,  # needed to get unused track IDs
     ):
         """Add detections of a single iteration to this tracker."""

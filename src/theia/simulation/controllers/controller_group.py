@@ -1,5 +1,4 @@
 import datetime
-import functools
 import itertools
 
 from theia.types import (
@@ -7,21 +6,37 @@ from theia.types import (
     Controller,
     Event,
     EventRelais,
+    SimulationContext,
     SituationalPicture,
 )
 
 
 class ControllerGroup(Controller, AbstractEventListener):
-    def __init__(self, controllers: list[Controller]):
-        super().__init__()
+    def __init__(self, controllers: list[Controller], **data):
+        """
+        Parameters
+        ----------
+        controllers: list[Controller]
+            Initial children.
+        **data:
+            Values of pydantic fields declared by subclasses.
+        """
+        super().__init__(**data)
         self._controllers = controllers
         self._relais = EventRelais()
         for c in controllers:
             c.register_event_listener(self._relais)
 
+    def bind(self, context: SimulationContext):
+        super().bind(context)
+        for c in self._controllers:
+            c.bind(context)
+
     def add_controller(self, controller: Controller):
         self._controllers.append(controller)
         controller.register_event_listener(self._relais)
+        if self._simulation_context is not None:
+            controller.bind(self._simulation_context)
 
     def update(self, situational_picture: SituationalPicture, dt: datetime.datetime):
         self._controllers = [
@@ -44,13 +59,14 @@ class ControllerGroup(Controller, AbstractEventListener):
         self.visual_sensors = itertools.chain.from_iterable(
             [child.visual_sensors for child in self._controllers]
         )
+        self.intel_sensors = itertools.chain.from_iterable(
+            [child.intel_sensors for child in self._controllers]
+        )
         self.firing_effectors = itertools.chain.from_iterable(
             [child.firing_effectors for child in self._controllers]
         )
-        self.geojson = functools.reduce(
-            lambda acc, d: acc | d,
-            [child.geojson for child in self._controllers],
-            {},
+        self.geojson = itertools.chain.from_iterable(
+            [child.geojson for child in self._controllers]
         )
 
     def register_event_listener(self, listener):

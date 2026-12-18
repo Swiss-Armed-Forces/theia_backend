@@ -117,9 +117,6 @@ class ZurichAirportScenarioFactory(AbstractSimulatorFactory):
             lats=[p.lat for p in points],
             lons=[p.lon for p in points],
             alts=[p.alt for p in points],
-            vxs=[0.0 for _ in range(len(points))],
-            vys=[0.0 for _ in range(len(points))],
-            vzs=[0.0 for _ in range(len(points))],
             cross_section_model=ConstantRcsModel(rcs=1.0),
         )
         effector = DirectFireEffector(
@@ -188,7 +185,7 @@ class ZurichAirportScenarioFactory(AbstractSimulatorFactory):
         point: Point,
         combat_range: float = 10_000,
         n_attacks: int = 3,
-        geojson_alts: list[float] = [2000.0],
+        geojson_alts: set[int] = {2000},
         name: str = "",
     ) -> Controller:
         # Source for default values:
@@ -237,7 +234,7 @@ class ZurichAirportScenarioFactory(AbstractSimulatorFactory):
             start_time=self._get_start_time(),
         )
 
-    def _get_blue_controller(self) -> Controller:
+    def _get_blue_controller(self) -> ControllerGroup:
         conf_center_controller = self._build_airport_controller()
         # BLUE sensors.
         radar_airport = build_flores_monostatic_radar(
@@ -405,7 +402,7 @@ class ZurichAirportScenarioFactory(AbstractSimulatorFactory):
             ]
         )
 
-    def _get_red_controller(self) -> Controller:
+    def _get_red_controller(self) -> ControllerGroup:
         conf_center_observer = self._build_airport_observer()
 
         #         : 48.29187

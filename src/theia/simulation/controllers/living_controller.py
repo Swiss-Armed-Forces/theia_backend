@@ -6,6 +6,7 @@ from theia.types import (
     Event,
     EventRelais,
     KillEvent,
+    SimulationContext,
     SituationalPicture,
     TheiaException,
 )
@@ -35,6 +36,11 @@ class LivingController(Controller, Generic[T]):
         self._relais = EventRelais()
         self.child.register_event_listener(self._relais)
 
+    @property
+    def is_alive(self) -> bool:
+        """Whether the corresponding ``KillEvent`` has not been received yet."""
+        return self._is_alive
+
     def on_event(self, event: Event):
         if isinstance(event, KillEvent) and event.target_id == self.target_id:
             if self._is_alive:
@@ -44,8 +50,9 @@ class LivingController(Controller, Generic[T]):
     def register_event_listener(self, listener):
         self._relais.register_event_listener(listener)
 
-    def add_controller(self, controller: Controller):
-        self.child.add_controller(controller)
+    def bind(self, context: SimulationContext):
+        super().bind(context)
+        self.child.bind(context)
 
     def update(self, situational_picture: SituationalPicture, dt: datetime.timedelta):
         if self._is_alive:
@@ -59,5 +66,6 @@ class LivingController(Controller, Generic[T]):
         self.targets = self.child.targets if self._is_alive else []
         self.pet_receivers = self.child.pet_receivers if self._is_alive else []
         self.visual_sensors = self.child.visual_sensors if self._is_alive else []
+        self.intel_sensors = self.child.intel_sensors if self._is_alive else []
         self.firing_effectors = self.child.firing_effectors if self._is_alive else []
-        self.geojson = self.child.geojson if self._is_alive else {}
+        self.geojson = self.child.geojson if self._is_alive else []

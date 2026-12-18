@@ -7,19 +7,30 @@ from pydantic import TypeAdapter
 from stonesoup.types.groundtruth import GroundTruthPath, GroundTruthState
 
 from theia.coordinates import CoordinateTransformations
+from theia.simulation.actions import (
+    Action,
+    ActionExecutedEvent,
+    ActionRejectedEvent,
+    AnyAction,
+)
 from theia.simulation.simulator import AbstractSimulationListener, Simulator
 from theia.types import (
     Event,
-    GeoJSONFeature,
+    GeoJSONAnnotation,
     KillEvent,
     MonostaticRadarDetection,
     MonostaticSensor,
     PclDetection,
     PclSensor,
     PetDetection,
+    ShipmentArrivedEvent,
+    ShipmentDepartedEvent,
+    ShipmentEvent,
+    ShipmentLostEvent,
     Shot,
     SituationalPicture,
     Snapshot,
+    StockLostEvent,
     Target,
     TextEvent,
     TrackInitEvent,
@@ -73,13 +84,17 @@ class FileLogger(AbstractSimulationListener):
         pass
 
     def on_snapshot(self, snapshot):
-        self.snapshots.append(snapshot.model_dump(mode="json"))
+        # TODO:
+        # This generates invalid JSON if any float within a Snapshot was NaN or Inf.
+        self.snapshots.append(json.dumps(snapshot.model_dump(mode="json")))
 
     def on_situational_picture(
         self,
         situational_picture: SituationalPicture,
         is_blue: bool,
     ):
+        if not self._log_situational_picture:
+            return
         self.situational_pictures.append(
             {
                 "team": "blue" if is_blue else "red",
@@ -110,13 +125,15 @@ class FileLogger(AbstractSimulationListener):
 
     def on_end(self):
         data = {
-            "snapshots": self.snapshots,
             "detections": self.detections,
             "events": [e.model_dump(mode="json") for e in self.events],
         }
         if self._log_situational_picture:
             data["situational_pictures"] = self.situational_pictures
-        text = json.dumps(data)
+        # Splice in the already serialised snapshots.
+        text = (
+            '{"snapshots": [' + ", ".join(self.snapshots) + "], " + json.dumps(data)[1:]
+        )
         with open(self._path, "a" if not self._override else "w") as file:
             file.write(text)
 
@@ -321,6 +338,30 @@ class LogLoader:
         return self._red_target_ground_truth
 
     @property
+    def blue_target_ids(self) -> set[int]:
+        """
+        IDs of all BLUE targets, i.e. the keys of ``blue_target_ground_truth``.
+
+        Much cheaper than the ground truth: reads the raw log instead of
+        validating all snapshots.
+        """
+        return self._target_ids(is_blue=True)
+
+    @property
+    def red_target_ids(self) -> set[int]:
+        """
+        IDs of all RED targets, i.e. the keys of ``red_target_ground_truth``.
+
+        Much cheaper than the ground truth: reads the raw log instead of
+        validating all snapshots.
+        """
+        return self._target_ids(is_blue=False)
+
+    def _target_ids(self, is_blue: bool) -> set[int]:
+        key = "blue_targets" if is_blue else "red_targets"
+        return {t["id"] for s in self._data["snapshots"] for t in s[key]}
+
+    @property
     def track_init_events(self) -> list[TrackInitEvent]:
         return [e for e in self._events if type(e) is TrackInitEvent]
 
@@ -335,6 +376,30 @@ class LogLoader:
     @property
     def kill_events(self) -> list[KillEvent]:
         return [e for e in self._events if type(e) is KillEvent]
+
+    @property
+    def shipment_events(self) -> list[ShipmentEvent]:
+        return [e for e in self._events if isinstance(e, ShipmentEvent)]
+
+    @property
+    def stock_lost_events(self) -> list[StockLostEvent]:
+        return [e for e in self._events if isinstance(e, StockLostEvent)]
+
+    @property
+    def shipment_lost_events(self) -> list[ShipmentLostEvent]:
+        return [e for e in self._events if isinstance(e, ShipmentLostEvent)]
+
+    @property
+    def actions(self) -> list[Action]:
+        return [e for e in self._events if isinstance(e, Action)]
+
+    @property
+    def action_executed_events(self) -> list[ActionExecutedEvent]:
+        return [e for e in self._events if isinstance(e, ActionExecutedEvent)]
+
+    @property
+    def action_rejected_events(self) -> list[ActionRejectedEvent]:
+        return [e for e in self._events if isinstance(e, ActionRejectedEvent)]
 
     @property
     def t_max(self) -> datetime.datetime:
@@ -480,7 +545,19 @@ class LogLoader:
 
     def _load_events(self):
         self._events = TypeAdapter(
-            list[TrackInitEvent | Shot | KillEvent | TextEvent]
+            list[
+                AnyAction
+                | ActionExecutedEvent
+                | ActionRejectedEvent
+                | TrackInitEvent
+                | Shot
+                | KillEvent
+                | ShipmentArrivedEvent
+                | ShipmentLostEvent
+                | ShipmentDepartedEvent
+                | StockLostEvent
+                | TextEvent
+            ]
         ).validate_python(self._data["events"])
 
 
@@ -606,15 +683,19 @@ class SituationalPictureBuffer(AbstractSimulationListener):
         Time of death for target IDs.
         If a target ID has no entry, the corresponding target is still alive.
         """
-        self._geojson_blue: dict[str, GeoJSONFeature] = {}
-        self._geojson_red: dict[str, GeoJSONFeature] = {}
+        self._geojson_blue: list[GeoJSONAnnotation] = []
+        self._geojson_red: list[GeoJSONAnnotation] = []
+        self._simulator: Simulator | None = None
 
     def register_simulator(self, simulator: Simulator):
         self._simulator = simulator
-        self._geojson_blue = simulator._blue_controller.geojson
-        self._geojson_red = simulator._red_controller.geojson
 
     def on_snapshot(self, snapshot: Snapshot):
+        # The controllers recompute their GeoJSON in every step; copy it, so
+        # it matches the snapshot.
+        if self._simulator is not None:
+            self._geojson_blue = list(self._simulator._root_controller(True).geojson)
+            self._geojson_red = list(self._simulator._root_controller(False).geojson)
         for target in snapshot.red_targets:
             traj = self._red_ground_truth_history.get(target.id, [])
             traj.append((snapshot.time, target))
@@ -684,6 +765,7 @@ class SituationalPictureBuffer(AbstractSimulationListener):
             return self._situational_picture_red
 
     def get_simulator(self) -> Simulator:
+        assert self._simulator is not None, "No simulator registered"
         return self._simulator
 
     def has_comleted(self) -> bool:
@@ -692,5 +774,8 @@ class SituationalPictureBuffer(AbstractSimulationListener):
     def get_events(self) -> list[Event]:
         return self._events
 
-    def get_geojson(self, is_blue: bool) -> dict[str, GeoJSONFeature]:
+    def get_geojson(self, is_blue: bool) -> list[GeoJSONAnnotation]:
+        # Only the GeoJSON of the latest snapshot is kept, not its history.
+        # Callers that ask for an earlier time (e.g. replay) get the current
+        # annotations, as if they were static.
         return self._geojson_blue if is_blue else self._geojson_red

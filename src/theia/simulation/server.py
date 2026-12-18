@@ -7,7 +7,6 @@ import os
 import pathlib
 from enum import Enum
 from functools import cache
-from typing import Optional
 
 import numpy as np
 import pydantic
@@ -27,14 +26,24 @@ from theia.detection.pcl import PclDetector
 from theia.distance import haversine, line_of_sight_distance
 from theia.grids import LatLonHeightGrid
 from theia.radar_equation import calculate_maximum_monostatic_range
+from theia.simulation.actions import AnyAction
+from theia.simulation.controllers.action_controller import (
+    ActionController,
+    CampSitesStatus,
+    RadarState,
+    radar_states,
+)
+from theia.simulation.scenario_import import TransportTime
 from theia.simulation.simulation_director import SimulationDirector
 from theia.simulation.theia_logging import SituationalPictureBuffer
 from theia.types import (
     Event,
+    GeoJSONAnnotation,
     GeoJSONFeature,
     GeoJSONMultiPolygon,
     GeoJSONPolygon,
     MonostaticSensor,
+    Party,
     PclSensor,
     Receiver,
     Sensor,
@@ -50,11 +59,21 @@ class Team(Enum):
 
 
 class EventMessage(pydantic.BaseModel):
+    id: int
+    """Event ID. Unique, except for unlogged ``TextEvent``s, which have -1"""
     time: datetime.datetime
+    party: Party | None
+    """Side the event belongs to; ``None`` if it concerns no single side"""
     msg: str
 
+    @staticmethod
     def from_event(event: Event) -> EventMessage:
-        return EventMessage(time=event.time, msg=str(event))
+        return EventMessage(
+            id=event.id,
+            time=event.time,
+            party=getattr(event, "party", None),
+            msg=str(event),
+        )
 
 
 class TrackPoint(pydantic.BaseModel):
@@ -81,8 +100,8 @@ class ExtrapolatedTrack(pydantic.BaseModel):
     """Resolved SIDC, ready to be rendered"""
     info: TargetInfo
     """Perceived categorical information about the tracked target"""
-    receiver: Optional[Receiver] = None
-    transmitter: Optional[Transmitter] = None
+    receiver: Receiver | None = None
+    transmitter: Transmitter | None = None
 
 
 class ExtrapolatedSituationalPicture(pydantic.BaseModel):
@@ -130,7 +149,7 @@ def create_app(
 
             track_points = []
             for t, y in zip(times, states, strict=True):
-                x, vx, y, vy, z, vz = y
+                x, _vx, y, _vy, z, _vz = y
                 lat, lon, alt = CoordinateTransformations.cartesian_to_geodetic(x, y, z)
                 # p = Point(lat=lat, lon=lon, alt=alt)
                 # v_east, v_north, v_up = CoordinateTransformations.ecef_to_enu(
@@ -209,7 +228,7 @@ def create_app(
         )
         polygons = calculate_coverage(
             director._simulator._terrain_model,
-            radar.receiver.point,
+            radar.receiver.antenna_point,
             max_dist,
             target_alt,
             lat_res,
@@ -333,6 +352,69 @@ def create_app(
             ),
         )
 
+    def action_controller(which: Team) -> ActionController | None:
+        """The root controller of a side if it is user-controlled."""
+        root = buffer.get_simulator()._root_controller(which == Team.blue)
+        return root if isinstance(root, ActionController) else None
+
+    @app.get("/is_user_controlled/{which}")
+    def is_user_controlled(which: Team) -> bool:
+        """Whether a side is commanded with actions (see ``/assign_action``)."""
+        return buffer.get_simulator().is_user_controlled(which == Team.blue)
+
+    @app.post("/assign_action/{which}")
+    def assign_action(which: Team, action: AnyAction) -> bool:
+        """
+        Queue an action for a side.
+
+        ``id``, ``time`` and ``party`` of the action are overwritten when it
+        is executed.
+
+        Returns whether the side accepts actions (is user-controlled). Whether
+        the action is possible is decided when it is executed; the outcome is
+        reported as an ``ActionExecutedEvent`` or ``ActionRejectedEvent``.
+        """
+        return buffer.get_simulator().assign_action(which == Team.blue, action)
+
+    @app.get("/camp_sites/{which}")
+    def get_camp_sites(which: Team) -> CampSitesStatus:
+        """
+        Live state of a side's camp sites and shipments.
+
+        Only camp sites a player commands are reported: if the side is not
+        user-controlled, the result is empty even if the side has camp sites
+        (they are simulated as targets, but nothing tracks their stock).
+        """
+        controller = action_controller(which)
+        if controller is None:
+            return CampSitesStatus(
+                time=buffer.get_simulator()._t, sites=[], shipments=[]
+            )
+        return controller.get_status()
+
+    @app.get("/radars/{which}")
+    def get_radars(which: Team) -> list[RadarState]:
+        """
+        Live state of a side's monostatic radars.
+
+        Dead radars are not reported.
+        """
+        controller = action_controller(which)
+        if controller is not None:
+            return controller.get_radar_states()
+        root = buffer.get_simulator()._root_controller(which == Team.blue)
+        return radar_states(root)
+
+    @app.get("/transport_times/{which}")
+    def get_transport_times(which: Team) -> list[TransportTime]:
+        """
+        Routes for moving stock between a side's camp sites.
+
+        Empty if the side is not user-controlled.
+        """
+        controller = action_controller(which)
+        return [] if controller is None else controller.transport_times
+
     @app.get("/health")
     def check_health():
         return "OK"
@@ -349,6 +431,20 @@ def create_app(
     def is_paused() -> bool:
         return director.is_paused()
 
+    @app.post("/stop")
+    def stop():
+        """
+        End the simulation properly, e. g. so that the log file is written.
+
+        Returns once the simulation has ended. A stopped simulation cannot be
+        resumed; the server keeps serving its final state.
+        """
+        director.stop()
+
+    @app.get("/is_stopped")
+    def is_stopped() -> bool:
+        return director.is_stopped()
+
     @app.get("/speedup")
     def get_speedup_factor() -> float:
         return buffer.get_simulator().get_speedup()
@@ -358,7 +454,7 @@ def create_app(
         buffer.get_simulator().set_speedup(speedup_factor)
 
     @app.get("/events")
-    def get_events(t_start: Optional[datetime.datetime] = None) -> list[EventMessage]:
+    def get_events(t_start: datetime.datetime | None = None) -> list[EventMessage]:
         no_constraint = t_start is None
         return [
             EventMessage.from_event(e)
@@ -367,7 +463,7 @@ def create_app(
         ]
 
     @app.get("/geojson/{which}")
-    def get_geojson(which: Team) -> dict[str, GeoJSONFeature]:
+    def get_geojson(which: Team) -> list[GeoJSONAnnotation]:
         return buffer.get_geojson(which == Team.blue)
 
     @app.get("/elevation_at/{lat}_{lon}")

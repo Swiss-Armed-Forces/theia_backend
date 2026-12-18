@@ -1,12 +1,15 @@
 import datetime
 import math
 
-from scipy.optimize import minimize
+import pydantic
 
 from theia.config import UNKNOWN_ID
 from theia.coordinates import CoordinateTransformations
 from theia.distance import line_of_sight_distance
 from theia.effectors import DirectFireEffector, IndirectFireEffector
+from theia.guidance import Vector, norm, scale
+from theia.guidance_law import AbstractGuidanceLaw, ProportionalNavigation
+from theia.guided_flight import fly_guided, launch_velocity
 from theia.terrain import AbstractTerrainModel
 from theia.types import (
     AbstractEffector,
@@ -21,24 +24,33 @@ from theia.types import (
     Velocity,
 )
 
-_EARLIEST_INTERCEPT_BIAS = 1e-3
+
+_FUEL_TOLERANCE = 1e-9
 """
-Tiny per-second penalty used in ``HomingSystem._get_next_position`` to break
-ties among all equally-valid (zero-deficit) intercept times in favor of the
-earliest one. Must stay far smaller than any genuine (squared-metres) deficit
-so it never overrides a real geometric difference, while still dominating
-floating-point noise on the exactly-zero plateau.
+Relative tolerance of the fuel check in ``HomingSystem._get_next_position``.
+``travelled_dist`` is summed from distances between ECEF positions of the
+order of 6e6 m, which carry noise of ~1e-9 m. Without a tolerance, a missile
+that has exactly enough fuel for a step (e. g. 600.0000000026 m travelled of
+900 m, with 300 m per step) is judged to be 1e-11 s short and self-destructs
+one step early. The tolerance (~1e-9 relative, i. e. 0.3 micrometres per
+300 m step) is far below any physical effect.
 """
 
 
 class HomingSystem(Controller):
     """
-    A target-seeking effector.
+    A target-seeking effector that steers with a pluggable guidance law.
 
-    The behaviour is to adjust the trajectory in order to approach an assigned
-    track with a constant velocity. The system will try to get as close as
-    possible to its target until it runs out of fuel.
+    The system flies at constant speed towards an assigned track. The
+    ``guidance`` law (by default *pure proportional navigation*, PN: it turns
+    proportionally to how fast the line of sight to the target rotates, and
+    flies straight on a collision course) commands the turns. It tries to get
+    as close as possible to its target until it runs out of fuel.
     The system commits suicide if it runs out of fuel or the assigned track disappears.
+
+    See :ref:`homing_system` for the guidance law, the simulation step
+    (launch heading, terminal snap, guidance sub-steps, swept closest-approach
+    check) and the design decisions.
 
     Loitering behaviour is not implemented in this class, but can be realised
     via a target assignment wrapper class (not implemented as of ``v0.2.0``).
@@ -47,8 +59,10 @@ class HomingSystem(Controller):
     Sting.
 
     Assumptions:
-    - Constant velocity; the same in all directions,
-      i. e. climbing / descending is the same as turning left / right.
+
+    - Constant speed; the same in all directions,
+      i. e. climbing / descending is the same as turning left / right. There
+      is no turn (acceleration) limit.
     - Constant fuel consumption.
     - The homing effector will try to get as close to the assigned target as
       possible, even if it cannot be reached.
@@ -63,6 +77,11 @@ class HomingSystem(Controller):
     """Maximum distance the effector can travel before committing suicide [m]"""
     point: Point
     """Position"""
+    velocity: Velocity = Velocity(vx=0.0, vy=0.0, vz=0.0)
+    """
+    Instantaneous velocity in ECEF coordinates [m / s]: Of magnitude ``speed``
+    once the system has flown its first step, zero before.
+    """
     rcs: ConcreteRcsModel
     effector: DirectFireEffector
     assigned_track_id: str
@@ -74,11 +93,36 @@ class HomingSystem(Controller):
     ``n_in_flight`` counter is decremented once this projectile is
     destroyed.
     """
+    guidance: AbstractGuidanceLaw = pydantic.Field(
+        default_factory=ProportionalNavigation
+    )
+    """
+    Guidance law that steers the system.
+    One instance per system: a law may keep internal state.
+    """
+    guidance_period: float = pydantic.Field(default=0.05, gt=0.0)
+    """
+    Maximum guidance sub-step [s]. The guidance law is evaluated once per
+    sub-step; a simulation step is divided into ``ceil(dt / guidance_period)``
+    equal sub-steps. The error of the flight is first order in this period.
+    """
     # Do not implement the radar sensor yet (KISS and YAGNI principles).
     # radar_sensor: MonostaticSensor | None
     name: str = ""
     travelled_dist: float = 0
     """Distance travelled so far [m]"""
+
+    _next_velocity: Vector | None = pydantic.PrivateAttr(default=None)
+    """
+    Velocity at the end of the step computed by ``_get_next_position``, handed
+    to ``update`` (which also applies the new point). ``None`` if there is none.
+    """
+
+    @pydantic.model_validator(mode="after")
+    def _mark_effector_self_destructing(self) -> "HomingSystem":
+        # The system destroys itself with its shot (see on_event).
+        self.effector.self_destructs = True
+        return self
 
     def on_event(self, event):
         if isinstance(event, Shot) and event.shooter.id == self.effector.id:
@@ -103,6 +147,12 @@ class HomingSystem(Controller):
         self.travelled_dist += math.sqrt(
             (new_x - old_x) ** 2 + (new_y - old_y) ** 2 + (new_z - old_z) ** 2
         )
+        # The guidance state, not the displacement over dt: the missile flies
+        # arcs, and its speed is constant.
+        if self._next_velocity is not None:
+            vx, vy, vz = self._next_velocity
+            self.velocity = Velocity(vx=vx, vy=vy, vz=vz)
+            self._next_velocity = None
         self.point = p
         self.targets = self._get_targets()
 
@@ -113,6 +163,8 @@ class HomingSystem(Controller):
                 id=UNKNOWN_ID,
                 time=time,
                 target_id=self.target_id,
+                party=self.info.party,
+                target_name=self.name,
             )
         )
 
@@ -121,9 +173,18 @@ class HomingSystem(Controller):
         situational_picture: SituationalPicture,
         dt: datetime.timedelta,
     ) -> Point | None:
+        """
+        Fly one simulation step.
+
+        Returns the position at the end of the step, or ``None`` if the system
+        committed suicide. The velocity at the end of the step is left in
+        ``_next_velocity`` for ``update``. See :ref:`homing_system` for the
+        algorithm.
+        """
         t = situational_picture.time
+        dt_seconds = dt.total_seconds()
         seconds_left = (self.max_dist - self.travelled_dist) / self.speed
-        if seconds_left < dt.seconds:
+        if seconds_left < dt_seconds * (1.0 - _FUEL_TOLERANCE):
             self._commit_suicide(t)
             return None
 
@@ -139,76 +200,55 @@ class HomingSystem(Controller):
             self._commit_suicide(t)
             return None
 
-        # Position at the time of the situational picture t.
-        pos_x, pos_y, pos_z = CoordinateTransformations.geodetic_to_cartesian(
+        position: Vector = CoordinateTransformations.geodetic_to_cartesian(
             self.point.lat,
             self.point.lon,
             self.point.alt,
         )
+        # The track is evaluated once per step; the target moves linearly
+        # within the step.
+        x, vx, y, vy, z, vz = track(t)
+        target_position: Vector = (x, y, z)
+        target_velocity: Vector = (vx, vy, vz)
 
-        def pseudo_distance_of_approach(seconds_in_future: float) -> float:
-            """
-            Assume the current time is t0 = 0 and the future time is t.
-            The target's future position P(t) is obtained via
-            extrapolation. It will have distance vector
-                P(t) = p + R(t) d(t), ||d(t)|| = 1
-            from the homing system's current position p.
-            We would like to find the distance of closest approach at time t, which
-            is given by
-                p(t) = p + r(t) * d(t), r(t) := min(t * speed, R(t)).
-            The minimum term in the radius is needed to avoid overshooting.
+        velocity = self._current_velocity(position, target_position, target_velocity)
 
-            The following cases are possible:
-            1. r^2(t) < R^2(t)
-                We do not reach the target, even assuming perfect planning.
-            2. r^2(t) == R^2(t)
-                We reach the target exactly. The distance is zero.
+        if dt_seconds <= 0.0:
+            self._next_velocity = velocity
+            return self.point
 
-            Case 2 holds not just at the earliest reachable time but for
-            every larger t too (once reachable, always reachable), so the
-            objective is exactly flat at zero across that entire range.
-            A tiny +_EARLIEST_INTERCEPT_BIAS * t term is added so the
-            optimizer's unique minimum is the *earliest* such t rather than
-            an arbitrary point on that plateau (up to and including
-            seconds_left, i.e. "wait until fuel nearly runs out"). Without
-            it, the computed lead direction can aim at the target's
-            position far later than necessary, wasting fuel and degrading
-            the intercept geometry instead of converging onto the target.
-
-            Returns
-            -------
-            float
-                R^2 - r^2 + bias, i. e. a number >= 0.
-            """
-            x, vx, y, vy, z, vz = track(
-                t + datetime.timedelta(seconds=seconds_in_future[0])
-            )
-            R2 = (pos_x - x) ** 2 + (pos_y - y) ** 2 + (pos_z - z) ** 2
-            r2 = min((seconds_in_future[0] * self.speed) ** 2, R2)
-            return R2 - r2 + _EARLIEST_INTERCEPT_BIAS * seconds_in_future[0]
-
-        result = minimize(
-            pseudo_distance_of_approach,
-            x0=[dt.seconds],
-            bounds=[(dt.seconds, seconds_left)],
-            tol=1e-6,
+        end_position, end_velocity = fly_guided(
+            position,
+            velocity,
+            target_position,
+            target_velocity,
+            dt_seconds,
+            law=self.guidance,
+            speed=self.speed,
+            guidance_period=self.guidance_period,
+            kill_radius=self.effector.combat_range,
         )
-        t_closest = result.x
-        x, vx, y, vy, z, vz = track(t + datetime.timedelta(seconds=t_closest[0]))
-        diff = (x - pos_x, y - pos_y, z - pos_z)
-        # Avoid division by zero.
-        R = max(math.sqrt(diff[0] ** 2 + diff[1] ** 2 + diff[2] ** 2), 1e-6)
-        direction = (diff[0] / R, diff[1] / R, diff[2] / R)
-        # Important: We make a tiny step towards the future expected closest approach.
-        r = min(dt.seconds * self.speed, R)
 
-        lat, lon, alt = CoordinateTransformations.cartesian_to_geodetic(
-            pos_x + r * direction[0],
-            pos_y + r * direction[1],
-            pos_z + r * direction[2],
-        )
-        p_next = Point(lat=lat, lon=lon, alt=alt)
-        return p_next
+        self._next_velocity = end_velocity
+        lat, lon, alt = CoordinateTransformations.cartesian_to_geodetic(*end_position)
+        return Point(lat=lat, lon=lon, alt=alt)
+
+    def _current_velocity(
+        self,
+        position: Vector,
+        target_position: Vector,
+        target_velocity: Vector,
+    ) -> Vector:
+        """
+        Velocity at the start of the step, of magnitude ``speed``.
+
+        Before the first step there is none: the system is launched, see
+        ``launch_velocity``.
+        """
+        speed = norm(self.velocity.as_tuple())
+        if speed > 0.0:
+            return scale(self.speed / speed, self.velocity.as_tuple())
+        return launch_velocity(position, target_position, target_velocity, self.speed)
 
     def _get_targets(self) -> list[Target]:
         return [
@@ -219,7 +259,7 @@ class HomingSystem(Controller):
                 info=self.info,
                 point=self.point,
                 cross_section_model=self.rcs,
-                velocity=Velocity(vx=0.0, vy=0.0, vz=0.0),
+                velocity=self.velocity,
                 receiver=None,
                 transmitter=None,
             ),

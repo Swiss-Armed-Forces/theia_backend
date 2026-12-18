@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import abc
 import datetime
 import json
-from typing import Literal, Optional
+import logging
+from typing import Annotated, ClassVar, Literal, Optional
 
 import matplotlib
 import numpy as np
@@ -10,11 +12,14 @@ import pydantic
 
 import theia
 from theia.config import (
+    BM_COMBAT_RANGE,
     CM_COMBAT_RANGE,
     CM_DEFAULT_MAX_FLIGHT_PATH_ANGLE,
     CM_DEFAULT_MIN_FLIGHT_PATH_ANGLE,
     CM_DEFAULT_SAMPLE_SPACING,
     CM_DEFAULT_TERMINAL_DIVE_ANGLE,
+    DRONE_DEFAULT_COMBAT_RANGE,
+    GBAD_MIN_TERRAIN_CLEARANCE,
     TERRAIN_HBV_DATA_DIR,
 )
 from theia.coordinates import POSITIONS_OF_INTEREST, CoordinateTransformations
@@ -29,20 +34,45 @@ from theia.detection.pet import PetDetector
 from theia.distance import line_of_sight_distance
 from theia.effectors import DirectFireEffector, IndirectFireEffector
 from theia.grids import LatLonHeightGrid
+from theia.guidance_law import ConcreteGuidanceLaw, ProportionalNavigation
+from theia.simulation.controllers.action_controller import ActionController
+from theia.simulation.controllers.camp_site_controller import CampSiteController
 from theia.simulation.controllers.controller_group import ControllerGroup
 from theia.simulation.controllers.critical_infrastructure_controller import (
     CriticalInfrastructureController,
 )
 from theia.simulation.controllers.fixed_path_kamikaze_drone import FixedPathOneWayDrone
 from theia.simulation.controllers.geojson_controller import GeoJsonController
+from theia.simulation.controllers.known_target_controller import (
+    KnownTargetController,
+)
 from theia.simulation.controllers.living_controller import LivingController
 from theia.simulation.controllers.monostatic_radar_controller import (
     MonostaticRadarController,
 )
+from theia.simulation.controllers.shooter_reveal_controller import (
+    ShooterRevealController,
+)
 from theia.simulation.controllers.static_gbad_controller import StaticGbadController
 from theia.simulation.controllers.static_gbad_coordinator import StaticGbadCoordinator
+from theia.simulation.controllers.switchable_radar import (
+    SwitchableMonostaticRadarController,
+)
 from theia.simulation.damage_model import AbstractDamageModel, UniformDamageModel
-from theia.simulation.simulator import Simulator, TimeCriterion
+from theia.simulation.path_generators import (
+    BallisticGenerator,
+    ClimbCruiseDiveGenerator,
+    PathGenerator,
+    TerrainFollowingGenerator,
+    build_trajectory,
+    convert_to_geodetic,
+)
+from theia.simulation.simulator import (
+    NeverCriterion,
+    Simulator,
+    TerminationCriterion,
+    TimeCriterion,
+)
 from theia.simulation.theia_logging import (
     CompositeSimulationListener,
     FileLogger,
@@ -57,7 +87,10 @@ from theia.types import (
     ConstantRcsModel,
     Controller,
     Entity,
+    GeoJSONAnnotation,
     GeoJSONFeature,
+    GeoJSONKind,
+    GeoJSONMultiPolygon,
     IdProvider,
     MonostaticSensor,
     Party,
@@ -65,6 +98,7 @@ from theia.types import (
     Point,
     Polarization,
     TargetCategory,
+    TargetInfo,
     TargetInfos,
     Trajectory,
 )
@@ -155,6 +189,12 @@ class IndirectFireEffectorFactory(pydantic.BaseModel):
     projectile_max_dist: float
     """Maximum distance the launched projectile can travel [m]"""
     projectile_rcs: ConstantRcsModel
+    projectile_guidance: ConcreteGuidanceLaw = pydantic.Field(
+        default_factory=ProportionalNavigation
+    )
+    """
+    Guidance law of the launched projectile, selected by its ``type`` tag.
+    """
     max_in_flight: int = 1
     """
     Maximum number of this effector's own projectiles allowed to be in
@@ -178,6 +218,7 @@ class IndirectFireEffectorFactory(pydantic.BaseModel):
                 Party.from_is_blue(is_blue)
             ),
             projectile_rcs=self.projectile_rcs,
+            projectile_guidance=self.projectile_guidance,
             max_in_flight=self.max_in_flight,
         )
 
@@ -189,6 +230,12 @@ class StaticGbadFactory(pydantic.BaseModel):
         discriminator="type"
     )
     name: str = ""
+    geojson_range_altitudes: set[int] = set()
+    """
+    Altitudes at which the effector range is published as GeoJSON [m above
+    sea level]. Direct fire: within combat range and line of sight; indirect
+    fire: within combat range only.
+    """
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -206,18 +253,37 @@ class StaticGbadFactory(pydantic.BaseModel):
         terrain: AbstractTerrainModel,
         is_blue: bool,
     ) -> StaticGbadController:
-        effector = (
-            self.gbad.to_effector(terrain, is_blue)
-            if isinstance(self.gbad, IndirectFireEffectorFactory)
-            else self.gbad.to_effector(terrain)
-        )
+        self._warn_if_on_or_below_terrain(terrain)
+        if isinstance(self.gbad, DirectFireEffectorFactory):
+            effector = self.gbad.to_effector(terrain)
+        elif isinstance(self.gbad, IndirectFireEffectorFactory):
+            effector = self.gbad.to_effector(terrain, is_blue)
+        else:
+            raise TypeError(f"Unknown GBAD factory type {type(self.gbad).__name__}")
         c = StaticGbadController(
             target_id=self.target_id,
             info=TargetInfos.GBAD.with_party(Party.from_is_blue(is_blue)),
             rcs=self.rcs,
             effector=effector,
+            target_name=self.name,
+            geojson_range_altitudes=self.geojson_range_altitudes,
         )
         return c
+
+    def _warn_if_on_or_below_terrain(self, terrain: AbstractTerrainModel):
+        # The terrain is only built in ScenarioFactory.to_simulator (loading it
+        # e.g. for SRTM is expensive), so this cannot be a pydantic validator.
+        p = self.gbad.point
+        elevation = terrain.elevationAt(p.lat, p.lon)
+        if p.alt - elevation < GBAD_MIN_TERRAIN_CLEARANCE:
+            logging.warning(
+                f"GBAD '{self.name}' (target ID {self.target_id}) at "
+                f"({p.lat:.5f}, {p.lon:.5f}, {p.alt:.1f} m) is "
+                f"{p.alt - elevation:+.1f} m above the terrain ({elevation:.1f} m), "
+                f"i. e. less than {GBAD_MIN_TERRAIN_CLEARANCE} m: its "
+                "line-of-sight checks start at or inside the terrain and are "
+                "unreliable."
+            )
 
 
 class FixedPathOneWayDroneFactory(pydantic.BaseModel):
@@ -283,7 +349,9 @@ class MonostaticSensorFactory(pydantic.BaseModel):
     vertical_antenna_diagram: AntennaDiagramFactory = AntennaDiagramFactory(name="none")
     name: str = ""
 
-    def to_controller(self, is_blue: bool) -> MonostaticRadarController:
+    def to_controller(
+        self, is_blue: bool, coverage: list[GeoJSONAnnotation] | None = None
+    ) -> MonostaticRadarController:
         attenuation_model = self.vertical_antenna_diagram.to_attenuation_model()
         sensor = self.sensor.model_copy(deep=True)
         sensor.transmitter.vertical_attenuation = attenuation_model
@@ -293,6 +361,8 @@ class MonostaticSensorFactory(pydantic.BaseModel):
             radar=sensor,
             is_blue=is_blue,
             rcs_model=ConstantRcsModel(rcs=self.rcs),
+            name=self.name,
+            coverage=coverage,
         )
         return LivingController(child=c, target_id=self.target_id)
 
@@ -317,6 +387,284 @@ class CriticalInfrastructureFactory(pydantic.BaseModel):
             rcs=self.rcs,
         )
         return LivingController(child=c, target_id=self.target_id)
+
+
+class _AmmoTemplateBase(pydantic.BaseModel, abc.ABC):
+    """
+    Physical settings of a round, shared by all rounds of a camp site.
+
+    Position, launch time and IDs are only filled in at launch, see
+    :meth:`to_controller`.
+
+    A subclass must implement :meth:`default_path_generator` and the abstract
+    properties, either as a property or as a ``ClassVar`` constant; otherwise
+    it cannot be instantiated.
+    """
+
+    rcs: float
+    """Radar cross section [m^2]"""
+
+    @abc.abstractmethod
+    def default_path_generator(self) -> PathGenerator:
+        """Path generator used when a launch does not specify one."""
+        raise NotImplementedError()
+
+    @property
+    @abc.abstractmethod
+    def round_name(self) -> str:
+        """Name of the round's effector"""
+        raise NotImplementedError()
+
+    @property
+    @abc.abstractmethod
+    def round_speed(self) -> float:
+        """Speed passed to the path generator [m/s]"""
+        raise NotImplementedError()
+
+    @property
+    @abc.abstractmethod
+    def round_combat_range(self) -> float:
+        """Distance to its goal within which the round attacks [m]"""
+        raise NotImplementedError()
+
+    @property
+    @abc.abstractmethod
+    def round_target_info(self) -> TargetInfo:
+        """Target info of the round, without party"""
+        raise NotImplementedError()
+
+    def to_controller(
+        self,
+        target_id: int,
+        effector_id: int,
+        p_start: Point,
+        destination: Point,
+        t_start: datetime.datetime,
+        path_generator: PathGenerator | None,
+        terrain: AbstractTerrainModel,
+        is_blue: bool,
+    ) -> LivingController[FixedPathOneWayDrone]:
+        """
+        Launch a round: build its fixed path and its one-shot effector.
+
+        Raises
+        ------
+        ValueError
+            If no path can be built for the given start and destination.
+        """
+        generator = (
+            self.default_path_generator() if path_generator is None else path_generator
+        )
+        path = generator.generate(
+            p_start,
+            destination,
+            t_start,
+            self.round_speed,
+            terrain,
+        )
+        trajectory = Trajectory(
+            target_id=target_id,
+            target_info=self.round_target_info.with_party(Party.from_is_blue(is_blue)),
+            times=path.times,
+            lats=path.lats,
+            lons=path.lons,
+            alts=path.alts,
+            cross_section_model=ConstantRcsModel(rcs=self.rcs),
+        )
+        round_controller = FixedPathOneWayDrone(
+            effector=DirectFireEffector(
+                id=effector_id,
+                name=self.round_name,
+                point=p_start,
+                combat_range=self.round_combat_range,
+                n_attacks_left=1,
+                terrain=terrain,
+                # One-shot round - no rate-of-fire limit applies.
+                cadence=float("inf"),
+            ),
+            trajectory=trajectory,
+            assigned_goal=path.end_point,
+            terrain=terrain,
+        )
+        return LivingController(child=round_controller, target_id=target_id)
+
+
+class BallisticMissileTemplate(_AmmoTemplateBase):
+    type: Literal["ballistic_missile"] = "ballistic_missile"
+    category: TargetCategory = TargetCategory.SHORT_RANGE_BALLISTIC_MISSILE
+
+    round_name: ClassVar[str] = "ballistic missile"
+    round_speed: ClassVar[float] = 0.0
+    """The ballistic path follows from the launch angle and the distance."""
+    round_combat_range: ClassVar[float] = BM_COMBAT_RANGE
+
+    def default_path_generator(self) -> PathGenerator:
+        return BallisticGenerator()
+
+    @property
+    def round_target_info(self) -> TargetInfo:
+        return TargetInfos.for_category(self.category)
+
+
+class CruiseMissileTemplate(_AmmoTemplateBase):
+    type: Literal["cruise_missile"] = "cruise_missile"
+    speed: float = pydantic.Field(gt=0)
+    """Constant speed along the path [m/s]"""
+    category: TargetCategory = TargetCategory.CRUISE_MISSILE
+
+    round_name: ClassVar[str] = "cruise missile"
+    round_combat_range: ClassVar[float] = CM_COMBAT_RANGE
+
+    def default_path_generator(self) -> PathGenerator:
+        return TerrainFollowingGenerator()
+
+    @property
+    def round_speed(self) -> float:
+        return self.speed
+
+    @property
+    def round_target_info(self) -> TargetInfo:
+        return TargetInfos.for_category(self.category)
+
+
+class OneWayDroneTemplate(_AmmoTemplateBase):
+    type: Literal["oneway_drone"] = "oneway_drone"
+    speed: float = pydantic.Field(gt=0)
+    """Constant speed along the path [m/s]"""
+    combat_range: float = DRONE_DEFAULT_COMBAT_RANGE
+    """Distance to its goal within which the drone attacks [m]"""
+
+    round_name: ClassVar[str] = "one-way drone"
+
+    def default_path_generator(self) -> PathGenerator:
+        return ClimbCruiseDiveGenerator()
+
+    @property
+    def round_speed(self) -> float:
+        return self.speed
+
+    @property
+    def round_combat_range(self) -> float:
+        return self.combat_range
+
+    @property
+    def round_target_info(self) -> TargetInfo:
+        return TargetInfos.for_category(TargetCategory.DRONE_CLASS_I)
+
+
+AmmoTemplate = Annotated[
+    BallisticMissileTemplate | CruiseMissileTemplate | OneWayDroneTemplate,
+    pydantic.Field(discriminator="type"),
+]
+
+
+class CampSite(pydantic.BaseModel):
+    """
+    Place where a side keeps counted stock of one ammunition type.
+
+    A launch site (``can_launch=True``) can launch its stock; a depot cannot.
+    The site itself is a target: if it is destroyed, its stock is lost.
+    """
+
+    id: int
+    """Camp site ID, unique within the order of battle"""
+    name: str
+    point: Point
+    target_id: int
+    """ID to be used to represent this site as a detectable target"""
+    rcs: float
+    """Radar cross section of the site [m^2]"""
+    n_ammo: int = pydantic.Field(ge=0)
+    """Number of rounds in stock at the start"""
+    ammo: AmmoTemplate
+    can_launch: bool
+    seconds_between_launches: float = pydantic.Field(ge=0)
+    """Reload time between two launches [s]"""
+
+    def target_info(self, is_blue: bool) -> TargetInfo:
+        """Categorical information of the site as a target."""
+        return TargetInfo(
+            sidc_template=TargetInfos.UNKNOWN.sidc_template,
+            tags=frozenset(
+                {"camp_site", "launch_site" if self.can_launch else "depot"}
+            ),
+            party=Party.from_is_blue(is_blue),
+        )
+
+    def to_controller(self, is_blue: bool) -> LivingController[CampSiteController]:
+        # The controller owns a copy, so this site keeps its initial stock.
+        return LivingController(
+            child=CampSiteController(
+                camp_site=self.model_copy(deep=True), is_blue=is_blue
+            ),
+            target_id=self.target_id,
+        )
+
+
+class ShooterRevealFactory(pydantic.BaseModel):
+    """
+    Intel source that reveals the positions of enemy shooters to this side.
+
+    Builds a ``ShooterRevealController`` (see there for the rules).
+    """
+
+    type: Literal["shooter_reveal"] = "shooter_reveal"
+    seconds_valid: float = pydantic.Field(gt=0)
+    """How long a shooter's position stays known after its shot [s]"""
+
+    def to_controller(self, is_blue: bool) -> ShooterRevealController:
+        return ShooterRevealController(
+            is_blue=is_blue,
+            valid_time=datetime.timedelta(seconds=self.seconds_valid),
+        )
+
+
+class KnownTargetFactory(pydantic.BaseModel):
+    """
+    Lasting intel about a stationary enemy target, e.g. a facility.
+
+    Builds a ``KnownTargetController`` that reports the target for the whole
+    simulation. ``point`` and ``target_info`` are this side's belief and are
+    used as given (including the party); they need not match a real target.
+    The IDs of the reported target are assigned when the simulation starts,
+    so the file holds none.
+    """
+
+    type: Literal["known_target"] = "known_target"
+    name: str = ""
+    point: Point
+    target_info: TargetInfo
+
+    def to_controller(self, is_blue: bool) -> KnownTargetController:
+        return KnownTargetController(point=self.point, target_info=self.target_info)
+
+
+IntelFactory = Annotated[
+    ShooterRevealFactory | KnownTargetFactory,
+    pydantic.Field(discriminator="type"),
+]
+"""Intel sources of a side; add further factories to the union."""
+
+
+# TODO: Fix this ugly workaround cleanly.
+# CampSiteController refers to CampSite, which cannot be imported there at
+# runtime (circular import).
+CampSiteController.model_rebuild()
+
+
+class TransportTime(pydantic.BaseModel):
+    """
+    One-way route for moving stock between two camp sites.
+
+    A return trip needs its own entry.
+    """
+
+    source_site_id: int
+    target_site_id: int
+    seconds_until_leave: float = pydantic.Field(ge=0)
+    """Time to break camp at the source site [s]"""
+    seconds_underway: float = pydantic.Field(ge=0)
+    """Time in transit [s]"""
 
 
 class MonostaticCoverageCalcSettings(pydantic.BaseModel):
@@ -365,11 +713,33 @@ class SimulationResults(pydantic.BaseModel):
     ]
     """calculation result, date of calculation [epochs]"""
 
-    def to_geojson_dict(self) -> dict[str, GeoJSONFeature]:
-        result: dict[str, GeoJSONFeature] = {}
+    def to_annotations(
+        self, sensor_id: int, target_id: int, name: str = ""
+    ) -> list[GeoJSONAnnotation]:
+        """
+        Monostatic coverages of a sensor as annotations.
+
+        `target_id` is the ID of the radar the sensor belongs to, `name` its
+        human-readable name for the hover text.
+        """
+        label = name or f"Monostatic #{sensor_id}"
+        result: list[GeoJSONAnnotation] = []
         for calc, _ in self.monostaticCoverages:
-            tag = f"Monostatic #{calc.sensorId}, {calc.settings.targetAlt:.0f} MASL, RCS={calc.settings.targetRcs:.1f}m^2"
-            result[tag] = calc.coverage
+            if calc.sensorId != sensor_id:
+                continue
+            alt = calc.settings.targetAlt
+            rcs = calc.settings.targetRcs
+            result.append(
+                GeoJSONAnnotation(
+                    id=f"sensor-range-{calc.sensorId}-{alt:g}-{rcs:g}",
+                    feature=GeoJSONFeature(
+                        geometry=GeoJSONMultiPolygon.merge(calc.coverage)
+                    ),
+                    kind=GeoJSONKind.SENSOR_RANGE,
+                    target_ids=[target_id],
+                    hover_text=f"{label} coverage @ {alt:.0f} MASL, RCS={rcs:.1f}m^2",
+                )
+            )
         return result
 
     def __add__(self, other: SimulationResults) -> SimulationResults:
@@ -389,11 +759,57 @@ class OrderOfBattle(pydantic.BaseModel):
     ballistic_missiles: list[BallisticMissileFactory]
     critical_infrastructure: list[CriticalInfrastructureFactory] = []
     cruise_missiles: list[CruiseMissileFactory] = []
+    camp_sites: list[CampSite] = []
+    """Sites with counted stock."""
+    transport_times: list[TransportTime] = []
+    """Routes along which stock can be moved between camp sites"""
+    intel: list[IntelFactory] = []
+    """Intel sources of this side"""
     unused_id_sensor: int
     unused_id_receiver: int
     unused_id_transmitter: int
     unused_id_effector: int
     unused_target_id: int
+    unused_id_camp_site: int = 0
+    """
+    Next free camp site ID. Defaults to 0 for ORBAT files written before camp
+    sites existed, which have none.
+    """
+    is_user_controlled: bool = False
+    """
+    Whether a player commands this side with actions. If so, ``to_controller``
+    returns a ``ActionController``. Defaults to False for ORBAT files written
+    before players existed.
+    """
+
+    @pydantic.model_validator(mode="after")
+    def _check_camp_sites(self) -> OrderOfBattle:
+        sites: dict[int, CampSite] = {}
+        for site in self.camp_sites:
+            if site.id in sites:
+                raise ValueError(f"Duplicate camp site ID: {site.id}")
+            sites[site.id] = site
+        for route in self.transport_times:
+            for site_id in (route.source_site_id, route.target_site_id):
+                if site_id not in sites:
+                    raise ValueError(
+                        f"Transport route refers to unknown camp site {site_id}"
+                    )
+            source = sites[route.source_site_id]
+            target = sites[route.target_site_id]
+            if source.ammo.type != target.ammo.type:
+                raise ValueError(
+                    f"Transport route {source.id} -> {target.id} connects "
+                    f"different ammunition types ({source.ammo.type} and "
+                    f"{target.ammo.type})"
+                )
+        if self.camp_sites and not self.is_user_controlled:
+            logging.warning(
+                f"Order of battle has {len(self.camp_sites)} camp site(s) but is "
+                "not user-controlled: the camp sites are simulated as targets "
+                "only; nobody can launch from them or move their stock."
+            )
+        return self
 
     @staticmethod
     def from_file(orbat_file: str) -> OrderOfBattle:
@@ -409,6 +825,7 @@ class OrderOfBattle(pydantic.BaseModel):
             and orbat.unused_id_transmitter >= id_provider._free_ids[Entity.TRANSMITTER]
             and orbat.unused_id_effector >= id_provider._free_ids[Entity.EFFECTOR]
             and orbat.unused_target_id >= id_provider._free_ids[Entity.TARGET]
+            and orbat.unused_id_camp_site >= id_provider._free_ids[Entity.CAMP_SITE]
         )
         if not consistent_ids:
             raise ValueError("ORBAT file is inconsistent: Unused IDs are used")
@@ -418,10 +835,30 @@ class OrderOfBattle(pydantic.BaseModel):
         self,
         terrain: AbstractTerrainModel,
         is_blue: bool,
-    ) -> Controller:
+    ) -> ControllerGroup:
         monostatic_controllers = [
-            s.to_controller(is_blue) for s in self.monostatic_sensors
+            s.to_controller(
+                is_blue,
+                self.simulationResults.to_annotations(
+                    s.sensor.id, s.target_id, s.name
+                ),
+            )
+            for s in self.monostatic_sensors
         ]
+        if self.is_user_controlled:
+            # The player can switch the radars on and off.
+            monostatic_controllers = [
+                LivingController(
+                    child=SwitchableMonostaticRadarController(
+                        child=living.child,
+                        sensor_id=factory.sensor.id,
+                    ),
+                    target_id=living.target_id,
+                )
+                for factory, living in zip(
+                    self.monostatic_sensors, monostatic_controllers, strict=True
+                )
+            ]
 
         ##########################
         # TODO: Load PCL sensors.
@@ -448,8 +885,10 @@ class OrderOfBattle(pydantic.BaseModel):
         infra_controllers = [
             c.to_controller(is_blue) for c in self.critical_infrastructure
         ]
+        camp_site_controllers = [s.to_controller(is_blue) for s in self.camp_sites]
+        intel_controllers = [i.to_controller(is_blue) for i in self.intel]
 
-        return GeoJsonController(
+        tree = GeoJsonController(
             child=ControllerGroup(
                 controllers=monostatic_controllers
                 + static_deployment_controllers
@@ -457,8 +896,20 @@ class OrderOfBattle(pydantic.BaseModel):
                 + bm_controllers
                 + cm_controllers
                 + infra_controllers
+                + camp_site_controllers
+                + intel_controllers
             ),
-            geojson_features=self.simulationResults.to_geojson_dict(),
+            geojson_features=[],
+        )
+        if not self.is_user_controlled:
+            return ControllerGroup(controllers=[tree])
+        return ActionController(
+            controllers=[tree],
+            is_blue=is_blue,
+            terrain=terrain,
+            camp_sites=camp_site_controllers,
+            transport_times=self.transport_times,
+            radars=monostatic_controllers,
         )
 
     def update_id_provider(self, id_provider: IdProvider):
@@ -507,6 +958,9 @@ class OrderOfBattle(pydantic.BaseModel):
         for missile in self.cruise_missiles:
             id_provider.register_entity(Entity.EFFECTOR, missile.effector_id)
             id_provider.register_entity(Entity.TARGET, missile.target_id)
+        for site in self.camp_sites:
+            id_provider.register_entity(Entity.CAMP_SITE, site.id)
+            id_provider.register_entity(Entity.TARGET, site.target_id)
 
     def reindex(self, id_provider: IdProvider):
         sensor_id_mapping: dict[int, int] = {}
@@ -556,6 +1010,14 @@ class OrderOfBattle(pydantic.BaseModel):
         for missile in self.cruise_missiles:
             missile.effector_id = id_provider.increment(Entity.EFFECTOR)
             missile.target_id = id_provider.increment(Entity.TARGET)
+        site_id_mapping: dict[int, int] = {}
+        for site in self.camp_sites:
+            site_id_mapping[site.id] = id_provider.increment(Entity.CAMP_SITE)
+            site.id = site_id_mapping[site.id]
+            site.target_id = id_provider.increment(Entity.TARGET)
+        for route in self.transport_times:
+            route.source_site_id = site_id_mapping[route.source_site_id]
+            route.target_site_id = site_id_mapping[route.target_site_id]
 
     def _trajectory_time_spans(
         self,
@@ -600,11 +1062,16 @@ class OrderOfBattle(pydantic.BaseModel):
             critical_infrastructure=orbat1.critical_infrastructure
             + orbat2.critical_infrastructure,
             cruise_missiles=orbat1.cruise_missiles + orbat2.cruise_missiles,
+            camp_sites=orbat1.camp_sites + orbat2.camp_sites,
+            transport_times=orbat1.transport_times + orbat2.transport_times,
+            intel=orbat1.intel + orbat2.intel,
             unused_id_sensor=id_provider.increment(Entity.SENSOR),
             unused_id_receiver=id_provider.increment(Entity.RECEIVER),
             unused_id_transmitter=id_provider.increment(Entity.TRANSMITTER),
             unused_id_effector=id_provider.increment(Entity.EFFECTOR),
             unused_target_id=id_provider.increment(Entity.TARGET),
+            unused_id_camp_site=id_provider.increment(Entity.CAMP_SITE),
+            is_user_controlled=orbat1.is_user_controlled or orbat2.is_user_controlled,
         )
 
     @staticmethod
@@ -663,6 +1130,31 @@ class DamageModelFactory(pydantic.BaseModel):
             raise RuntimeError(f"Unknown damage model {self.model_name}")
 
 
+class TimeTermination(pydantic.BaseModel):
+    """Stop the simulation after ``stop_time``."""
+
+    type: Literal["time"] = "time"
+    stop_time: datetime.datetime
+
+    def to_criterion(self) -> TerminationCriterion:
+        return TimeCriterion(end_time=self.stop_time)
+
+
+class NeverTermination(pydantic.BaseModel):
+    """Run until the simulation is stopped from outside, e. g. for a game."""
+
+    type: Literal["never"] = "never"
+
+    def to_criterion(self) -> TerminationCriterion:
+        return NeverCriterion()
+
+
+Termination = Annotated[
+    TimeTermination | NeverTermination,
+    pydantic.Field(discriminator="type"),
+]
+
+
 class ScenarioFactory(pydantic.BaseModel):
     name: str
     start_time: datetime.datetime
@@ -682,6 +1174,13 @@ class ScenarioFactory(pydantic.BaseModel):
     """List of GeoJSON objects for BLUE that belong to the same tag."""
     red_geojson: dict[str, list[GeoJSONFeature]] = {}
     """List of GeoJSON objects for RED that belong to the same tag."""
+    termination: Termination | None = None
+    """When the simulation stops. ``None`` means after ``stop_time``."""
+
+    def termination_criterion(self) -> TerminationCriterion:
+        if self.termination is None:
+            return TimeCriterion(end_time=self.stop_time)
+        return self.termination.to_criterion()
 
     def update_id_provider(self, id_provider: IdProvider):
         self.blue_orbat.update_id_provider(id_provider)
@@ -730,7 +1229,7 @@ class ScenarioFactory(pydantic.BaseModel):
             red_tracker=self.red_tracker.to_tracker(rng),
             start_time=self.start_time,
             time_step=datetime.timedelta(seconds=self.time_step),
-            termination_criterion=TimeCriterion(end_time=self.stop_time),
+            termination_criterion=self.termination_criterion(),
             min_time_per_step=min_time_step,
             rng=rng,
             listener=listener,
@@ -752,12 +1251,12 @@ class BallisticMissileFactory(pydantic.BaseModel):
     target_id: int
     effector_id: int
     rcs: float
-    alpha: Optional[float] = 45.0
+    alpha: float | None = 45.0
     """Launch angle w. r. t. LOS [°]"""
     category: TargetCategory = TargetCategory.SHORT_RANGE_BALLISTIC_MISSILE
 
     def model_post_init(self, __context):
-        self._v0, self._times, self._trajectory_data = _build_trajectory(
+        self._v0, self._times, self._trajectory_data = build_trajectory(
             np.deg2rad(self.alpha),
             self.p_start,
             self.p_stop,
@@ -769,7 +1268,7 @@ class BallisticMissileFactory(pydantic.BaseModel):
                 id=self.effector_id,
                 name="ballistic missile",
                 point=self.p_start,
-                combat_range=100.0,
+                combat_range=BM_COMBAT_RANGE,
                 n_attacks_left=1,
                 terrain=self.terrain.to_terrain(),
                 # One-shot missile - no rate-of-fire limit applies.
@@ -782,21 +1281,18 @@ class BallisticMissileFactory(pydantic.BaseModel):
         return LivingController(child=bm, target_id=bm.trajectory.target_id)
 
     def get_trajectory(self, is_blue: bool) -> Trajectory:
-        points = _convert_to_geodetic(self.p_start, self.p_stop, self._trajectory_data)
+        points = convert_to_geodetic(self.p_start, self.p_stop, self._trajectory_data)
         return Trajectory(
             target_id=self.target_id,
             target_info=TargetInfos.for_category(self.category).with_party(
                 Party.from_is_blue(is_blue)
             ),
             times=[
-                datetime.datetime.fromtimestamp(t, tz=datetime.UTC) for t in self._times
+                self.t_start + datetime.timedelta(seconds=float(t)) for t in self._times
             ],
             lats=[p.lat for p in points],
             lons=[p.lon for p in points],
             alts=[p.alt for p in points],
-            vxs=[0.0 for p in points],
-            vys=[0.0 for p in points],
-            vzs=[0.0 for p in points],
             cross_section_model=ConstantRcsModel(rcs=self.rcs),
         )
 
@@ -934,7 +1430,6 @@ class CruiseMissileFactory(pydantic.BaseModel):
 
     def get_trajectory(self, is_blue: bool) -> Trajectory:
         path = self.path
-        n = len(path.times)
         return Trajectory(
             target_id=self.target_id,
             target_info=TargetInfos.for_category(self.category).with_party(
@@ -946,74 +1441,8 @@ class CruiseMissileFactory(pydantic.BaseModel):
             lats=path.lats.tolist(),
             lons=path.lons.tolist(),
             alts=path.alts.tolist(),
-            # Velocities are not modelled; derive them from the positions if needed.
-            vxs=[0.0] * n,
-            vys=[0.0] * n,
-            vzs=[0.0] * n,
             cross_section_model=ConstantRcsModel(rcs=self.rcs),
         )
-
-
-def _build_trajectory(alpha: float, p_start: Point, p_stop: Point, dt: int = 1):
-    """
-    Calculate a ballistic trajectory that connects the start and stop point.
-
-    The only force considered is gravity.
-
-    Parameters
-    ----------
-    alpha: float
-        Start angle of the ballistic motion [rad] in the 2D coordinate system
-        (see "Returns")
-    p_start: Point
-        Start point of the trajectory
-    p_stop: Point
-        Stop point of the trajectory
-    dt: int
-        Number of seconds to use for representing the trajectory
-
-    Returns
-    -------
-    v0: float
-        Initial velocity [m/s]
-    times: np.ndarray
-        Time steps of the trajectory [s]. Shape (N,).
-    trajectory: np.ndarray
-        Points along the trajectory at 10s resolution. Shape (N, 2).
-        Column 0 contains the horizontal component, column 1 the vertical component
-        of the trajectory.
-        The coordinate system is spanned by the LOS from start to end point and
-        the parto of radial direction at the start point that is orthogonal to the LOS.
-    """
-    distance = line_of_sight_distance(*p_start.as_tuple(), *p_stop.as_tuple())
-
-    p_start_ecef = np.array(
-        CoordinateTransformations.geodetic_to_cartesian(*p_start.as_tuple())
-    )
-    p_stop_ecef = np.array(
-        CoordinateTransformations.geodetic_to_cartesian(*p_stop.as_tuple())
-    )
-    direction = p_stop_ecef - p_start_ecef
-    direction /= np.linalg.norm(direction)
-
-    v0 = np.sqrt(9.81 * distance / (2 * np.cos(alpha) * np.sin(alpha)))
-    t_stop = 2 * np.sin(alpha) * v0 / 9.81
-
-    times = np.arange(0, t_stop, dt).tolist() + [t_stop]
-    xs = []
-    ys = []
-    for t in times:
-        x = np.cos(alpha) * v0 * t
-        y = np.sin(alpha) * v0 * t - 0.5 * 9.81 * t**2
-        xs.append(x)
-        ys.append(y)
-
-    if t_stop % 1 != 0:
-        times.append(np.ceil(t_stop))
-        xs.append(xs[-1])
-        ys.append(ys[-1])
-
-    return v0, times, np.vstack([xs, ys]).T
 
 
 def _build_earth_curvature(p_start, p_stop, altitude=0):
@@ -1039,59 +1468,55 @@ def _build_earth_curvature(p_start, p_stop, altitude=0):
     return np.vstack([xs, ys]).T
 
 
-def _convert_to_geodetic(
-    p_start: Point,
-    p_stop: Point,
-    trajectory: np.ndarray,
-) -> list[Point]:
-    p_start_ecef = np.array(
-        CoordinateTransformations.geodetic_to_cartesian(*p_start.as_tuple())
-    )
-    p_stop_ecef = np.array(
-        CoordinateTransformations.geodetic_to_cartesian(*p_stop.as_tuple())
-    )
-
-    x_direction = p_stop_ecef - p_start_ecef
-    x_direction /= np.linalg.norm(x_direction)
-    y_direction = p_start_ecef / np.linalg.norm(p_start_ecef)
-    y_direction -= np.dot(x_direction, y_direction) * x_direction
-    assert np.isclose(np.dot(x_direction, y_direction), 0)
-
-    points: list[Point] = []
-    for x, y in trajectory:
-        p_ecef = p_start_ecef + x * x_direction + y * y_direction
-        p = CoordinateTransformations.cartesian_to_geodetic(*p_ecef)
-        points.append(Point(lat=p[0], lon=p[1], alt=p[2]))
-    return points
-
-
 def build_scenario(
     scenario_name: str,
     terrain_factory: TerrainFactory,
     seed: int,
     orbat_blue: OrderOfBattle,
     orbat_red: OrderOfBattle,
+    t_min: datetime.datetime | None = None,
 ) -> ScenarioFactory:
+    """
+    ``t_min`` is the start time. Default: the start of the first scripted
+    mobile part, or now for a game without any.
+    """
     id_provider = IdProvider()
     orbat_blue.update_id_provider(id_provider)
     orbat_red.reindex(id_provider)
 
-    t_min = None
+    # Time span of the scripted mobile parts
+    parts_min = None
     t_max = None
-    if orbat_blue.t_min is not None:
-        t_min = orbat_blue.t_min
-        t_max = orbat_blue.t_max
-    if orbat_red.t_min is not None:
-        t_min = orbat_red.t_min if t_min is None else min(t_min, orbat_red.t_min)
-        t_max = orbat_red.t_max if t_max is None else max(t_max, orbat_red.t_max)
+    for orbat in (orbat_blue, orbat_red):
+        if orbat.t_min is not None:
+            parts_min = orbat.t_min if parts_min is None else min(parts_min, orbat.t_min)
+            t_max = orbat.t_max if t_max is None else max(t_max, orbat.t_max)
 
-    if t_min is None or t_max is None:
+    is_game = orbat_blue.is_user_controlled or orbat_red.is_user_controlled
+    if parts_min is None and not is_game:
         raise ValueError("No mobile parts in the simulation!")
+
+    if t_min is None:
+        # A game needs no scripted mobile parts: the players launch them.
+        t_min = (
+            parts_min
+            if parts_min is not None
+            else datetime.datetime.now(datetime.UTC).replace(microsecond=0)
+        )
+    elif parts_min is not None and parts_min < t_min:
+        raise ValueError(
+            f"The start time {t_min} is after the first mobile part ({parts_min})"
+        )
+    if t_max is None:
+        # Unused for termination: a game never terminates by itself.
+        t_max = t_min
 
     t_max = datetime.datetime.fromtimestamp(
         np.ceil(t_max.timestamp() + 1),
         datetime.UTC,
     )
+    # A game runs until it is stopped from outside.
+    termination = NeverTermination() if is_game else None
 
     tracker_params = PseudoTrackerParams(
         removal_patience=10,
@@ -1121,5 +1546,6 @@ def build_scenario(
         terrain_model=terrain_factory,
         damage_model=DamageModelFactory(model_name="kill_always"),
         seed=seed,
+        termination=termination,
     )
     return scenario
