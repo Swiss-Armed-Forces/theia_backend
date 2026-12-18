@@ -28,3 +28,4 @@ visualisation frontend, see their respective repositories.
    concepts/cruise_missile
    concepts/homing_system
    api
+   changelog

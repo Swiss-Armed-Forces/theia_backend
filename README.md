@@ -135,7 +135,9 @@ The HTML output is written to `doc/build/html/index.html`.
 
 ### Publishing a new release
 
-The package version is inferred from git tags (semantic versioning):
+The package version is inferred from git tags (semantic versioning). Before
+tagging, rename the "Unreleased" section of `CHANGELOG.rst` to the new version
+and its date, and add a new empty "Unreleased" section above it:
 
 ```bash
 git tag v1.2.3   # insert your version
